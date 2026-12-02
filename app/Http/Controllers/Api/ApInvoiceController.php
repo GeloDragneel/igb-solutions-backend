@@ -794,7 +794,97 @@ abstract class ApInvoiceController extends SalesController
             return response()->json(['id' => $id, 'invoice_no' => $invoiceNo]);
         });
     }
+    public function apUpdate(Request $request, int $id)
+    {
+        $d = $request->validate($this->apRules());
 
+        $addedBy = $this->addedByFor($request);
+        $caid    = $this->caidFor($request);
+        $inv = $this->apFind($addedBy, 'id', $id);
+        if (!$inv) return response()->json(['message' => 'Invoice not found.'], 404);
+
+        // the new months and the month the invoice already sits in must not be closed
+        if ($msg = $this->lockedMessage($caid, ['Declared Month' => $d['declared_month'],
+            '2307 (VT/PT) Declared Month' => $d['vt_month'] ?? null, '2307 (IT) Declared Month' => $d['it_month'] ?? null])) {
+            return response()->json(['message' => $msg], 422);
+        }
+        if ($this->apLocked($caid, [$inv->declared_month])) {
+            return response()->json(['message' => 'This invoice is in a closed Declared Month.'], 422);
+        }
+
+        // document number changed to one already used → supervisor override (doc_override_token)
+        if ($refuse = $this->docGuard($request, (int) $addedBy, $d['document_no'] ?? null, $inv->id, $inv->document_no ?? null)) {
+            return $refuse;
+        }
+
+        $lineRows = $this->apLineRows($d['lines']);
+        $linesNet = array_sum(array_map(fn ($l) => $l['amount'] - $l['discount_amount'], $lineRows));
+        $wtaxVt = $this->r4($d['2307_vt'] ?? 0);
+        $wtaxIt = $this->r4($d['2307_it'] ?? 0);
+        $grand  = $this->r4($d['grand_total']);
+        $exRate = (float) ($d['ex_rate'] ?? 1) ?: 1;
+        $expected = $this->r4($linesNet * $exRate - ($wtaxVt + $wtaxIt));
+        if (abs($expected - $grand) > 0.01) {
+            return response()->json(['message' => "Grand total doesn't match the items (expected {$expected}, got {$grand}). Please refresh and try again."], 422);
+        }
+
+        return DB::transaction(function () use ($d, $inv, $addedBy, $lineRows, $wtaxVt, $wtaxIt, $grand) {
+            $statusId = $this->apStatusFor($addedBy, $d['account_code'] ?? null, $inv->invoice_status_id, $inv, $grand);
+            $vt = ($d['atc_vt_id'] ?? null) ? ($d['vt_month'] ?? null) : null;
+            $it = ($d['atc_it_id'] ?? null) ? ($d['it_month'] ?? null) : null;
+
+            $master = [
+                'vendor_id'              => $d['customer_id'] ?: null,
+                'transaction_date'       => $d['transaction_date'],
+                'declared_month'         => $d['declared_month'],
+                'account_code'           => $d['account_code'] ?? null,
+                'document_no'            => $d['document_no'] ?? null,
+                'document_type_id'       => $d['document_type_id'] ?? null,
+                'currency'               => $d['currency'] ?? 'PHP',
+                'ex_rate'                => $d['ex_rate'] ?? 1,
+                'sub_total'              => $this->r4($d['sub_total']),
+                'total'                  => $this->r4($d['total']),
+                'grand_total'            => $grand,
+                'discount_amount'        => $this->r4($d['discount_amount'] ?? 0),
+                'discount_type_id'       => $d['discount_type_id'] ?? null,
+                'atc_vt_id'              => $d['atc_vt_id'] ?: null,
+                'atc_it_id'              => $d['atc_it_id'] ?: null,
+                '2307_vt'                => $wtaxVt,
+                '2307_it'                => $wtaxIt,
+                '2307_vt_declared_month' => $vt,
+                '2307_it_declared_month' => $it,
+                'remarks'                => $d['remarks'] ?? null,
+                'invoice_status_id'      => $statusId,
+                'updated_at'             => now(),
+            ];
+            DB::table(self::M)->where('id', $inv->id)->update($this->apOnly(self::M, $master));
+
+            // lines: replaced (same fields as a new invoice; invoice no., audit status and added_by kept)
+            DB::table(self::D)->where('invoice_no', $inv->invoice_no)->delete();
+            foreach ($lineRows as $l) {
+                DB::table(self::D)->insert($this->apOnly(self::D, $l + [
+                    'invoice_no'             => $inv->invoice_no,
+                    'table_id'               => $inv->id,
+                    'document_no'            => $master['document_no'],
+                    'declared_month'         => $master['declared_month'],
+                    'currency'               => $master['currency'],
+                    'ex_rate'                => $master['ex_rate'],
+                    '2307_vt_declared_month' => $vt,
+                    '2307_it_declared_month' => $it,
+                    'added_by'               => $addedBy,
+                    'vendor_id'              => $master['vendor_id'],
+                    'transaction_date'       => $master['transaction_date'],
+                    'invoice_status_id'      => $statusId,
+                    'audit_status_id'        => $inv->audit_status_id ?? null,
+                    'trans_type'             => $this->apType,
+                    'created_at'             => now(),
+                    'updated_at'             => now(),
+                ]));
+            }
+
+            return response()->json(['message' => 'Invoice updated.', 'id' => $inv->id, 'invoice_no' => $inv->invoice_no]);
+        });
+    }
     /* POST /api/{module}/{id}/attachment */
     public function apUploadAttachment(Request $request, int $id)
     {

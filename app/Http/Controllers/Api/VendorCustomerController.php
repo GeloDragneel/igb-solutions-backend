@@ -79,6 +79,34 @@ class VendorCustomerController extends SalesController
         return response()->json($this->socialsOf([$id])[$id] ?? []);
     }
 
+    /* ---------- Customer Code / Vendor Code (m_vendor_customer.code) ---------- */
+    private function hasCode(): bool
+    {
+        static $has = null;
+        return $has ??= Schema::hasColumn('m_vendor_customer', 'code');
+    }
+
+    /** next free code of this account: C-0001 … (customers) · V-0001 … (vendors) */
+    private function nextCode(int $addedBy, string $userType): string
+    {
+        $prefix = $userType === 'Vendor' ? 'V-' : 'C-';
+        $max = 0;
+        foreach (VendorCustomer::where('entry_by', $addedBy)->where('user_type', $userType)
+            ->where('code', 'like', $prefix . '%')->pluck('code') as $c) {
+            if (preg_match('/^' . preg_quote($prefix, '/') . '(\d+)$/', (string) $c, $m)) $max = max($max, (int) $m[1]);
+        }
+        return $prefix . str_pad((string) ($max + 1), 4, '0', STR_PAD_LEFT);
+    }
+
+    /** the code is already used by another customer / vendor of this account → message */
+    private function codeTaken(int $addedBy, string $userType, ?string $code, ?int $exceptId = null): ?string
+    {
+        if (!$this->hasCode() || $code === null || $code === '') return null;
+        $used = VendorCustomer::where('entry_by', $addedBy)->where('user_type', $userType)->where('code', $code)
+            ->when($exceptId, fn ($q) => $q->where('id', '<>', $exceptId))->value('name');
+        return $used ? "{$userType} Code {$code} is already used by {$used}." : null;
+    }
+
     /** form fields → m_vendor_customer columns (the table has branch_type, tax_type, link_by_caid) */
     private function contactRow(array $d): array
     {
@@ -91,7 +119,7 @@ class VendorCustomerController extends SalesController
             'address'      => $d['address'] ?? null,
             'city_country' => $d['city_country'] ?? null,
             'link_by_caid' => !empty($d['link_caid']) ? (int) $d['link_caid'] : null,
-        ];
+        ] + ($this->hasCode() && array_key_exists('code', $d) ? ['code' => $d['code']] : []);
     }
 
     /* GET /api/contacts/{type} */
@@ -111,6 +139,7 @@ class VendorCustomerController extends SalesController
 
         return response()->json($rows->map(fn ($r) => [
             'id'             => $r->id,
+            'code'           => $r->code ?? null,
             'name'           => $r->name,
             'tin'            => $r->tin,
             'branch_code'    => $r->branch_code,
@@ -169,6 +198,7 @@ class VendorCustomerController extends SalesController
     {
         $vendor = $userType === 'Vendor';
         return [
+            'code'           => ['nullable', 'string', 'max:30'],
             'name'           => $vendor
                 ? ['required', 'string', 'max:150', 'regex:/^[a-zA-Z0-9\s.,\-&\']+$/']
                 : ['required', 'string', 'max:150'],
@@ -206,6 +236,12 @@ class VendorCustomerController extends SalesController
         $socials = $d['socials'] ?? null;
         unset($d['socials']);
 
+        // Customer / Vendor Code: typed one (must be free) · blank → next C-0001 / V-0001
+        $userType = $this->userType($type);
+        $d['code'] = trim((string) ($d['code'] ?? ''));
+        if ($msg = $this->codeTaken((int) $addedBy, $userType, $d['code'])) return response()->json(['message' => $msg], 422);
+        if ($d['code'] === '' && $this->hasCode()) $d['code'] = $this->nextCode((int) $addedBy, $userType);
+
         // forceFill: saves every field even when the model's $fillable doesn't list it (branch_type_id, tax_type_id …)
         $c = new VendorCustomer();
         $c->forceFill($this->contactRow($d) + [
@@ -231,6 +267,12 @@ class VendorCustomerController extends SalesController
         $d = $request->validate($this->contactRules($this->userType($type)), $this->contactMessages());
         $socials = array_key_exists('socials', $d) ? ($d['socials'] ?? []) : null;
         unset($d['socials']);
+        // Customer / Vendor Code: blank keeps the old one (or numbers it) · must be free
+        if (array_key_exists('code', $d)) {
+            $d['code'] = trim((string) ($d['code'] ?? ''));
+            if ($d['code'] === '') $d['code'] = $c->code ?: ($this->hasCode() ? $this->nextCode((int) $c->entry_by, $c->user_type) : null);
+            if ($msg = $this->codeTaken((int) $c->entry_by, $c->user_type, $d['code'], $c->id)) return response()->json(['message' => $msg], 422);
+        }
         $c->forceFill($this->contactRow($d))->save();   // Branch Type → branch_type, Tax Registration → tax_type
         $this->saveSocials((int) $c->id, $socials);
 

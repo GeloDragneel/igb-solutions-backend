@@ -372,12 +372,13 @@ class ReportController extends SalesController
 
         $rows = [];
 
-        $push = function(int $seq, int $id, string $date, string $docNo, $code, $vendorId, string $desc, float $dr, float $cr) use (&$rows, $vendors) {
+        $push = function(int $seq, int $id, string $date, string $docNo, $code, $vendorId, string $desc, float $dr, float $cr) use (&$rows, $vendors, $apMasters, $apLines) {
             $rows[] = [
                 'date' => $date,
                 'invoice_no' => $docNo,
                 'account_id' => (string) $code,
                 'tran' => $docNo,
+                'ref' => (string) (($seq === 0 ? $apMasters : $apLines)->firstWhere('id', $id)->invoice_no ?? ''),   // AP no. → Journals row opens the details
                 'name' => (string) ($vendors[$vendorId] ?? ''),
                 'description' => $desc,
                 'debit' => round($dr, 4),
@@ -469,12 +470,13 @@ class ReportController extends SalesController
 
         $rows = [];
 
-        $push = function (int $seq, int $id, string $date, string $docNo, $code, $vendorId, string $desc, float $dr, float $cr) use (&$rows, $vendors) {
+        $push = function (int $seq, int $id, string $date, string $docNo, $code, $vendorId, string $desc, float $dr, float $cr) use (&$rows, $vendors, $apMasters, $apLines) {
             $rows[] = [
                 'date' => $date,
                 'invoice_no' => $docNo,
                 'account_id' => (string) $code,
                 'tran' => $docNo,
+                'ref' => (string) (($seq === 0 ? $apMasters : $apLines)->firstWhere('id', $id)->invoice_no ?? ''),   // AP no. → Journals row opens the details
                 'name' => (string) ($vendors[$vendorId] ?? ''),
                 'description' => $desc,
                 'debit' => round($dr, 4),
@@ -800,14 +802,14 @@ class ReportController extends SalesController
         /* ---------- AP invoice lines, expenses only (old WHERE_1) ---------- */
         $q = PurchaseExpenseDetail::whereIn('added_by', $ids)
             ->expenses()->where('record_status', 'posted')
-            ->whereNotNull('vendor_id');                          // old INNER JOIN lib_vendor_customer
+            ->whereNotNull('vendor_id'); // old INNER JOIN lib_vendor_customer
 
         if ($type === 'DR') $q->whereBetween('transaction_date', [$from, $to])->where('invoice_status_id', '<>', 5)
-                              ->orderBy('transaction_date');
+            ->orderBy('transaction_date');
         if ($type === 'DM') $q->whereBetween('declared_month', [$from, $to])->where('invoice_status_id', '<>', 5)
-                              ->orderBy('transaction_date')->orderBy('id');
+            ->orderBy('transaction_date')->orderBy('id');
         if ($type === 'DE') $q->whereBetween(\DB::raw('DATE(created_at)'), [$from, $to])
-                              ->orderBy('created_at');
+            ->orderBy('created_at');
 
         if (!empty($d['account_code']) && $d['account_code'] !== '0') {
             $q->where('account_code', $d['account_code']);
@@ -877,6 +879,7 @@ class ReportController extends SalesController
         $gjMode          = $opt['gj'] ?? 'all';         // all = normal + adjusting · normal · adjusting (journal entry types)
         $want            = fn (string $src) => !$only || in_array($src, $only, true);
         $lite            = $opt['lite'] ?? false;      // totals only (beginning balance): no customer / vendor names
+        $keepCodes       = !empty($opt['codes']) ? array_fill_keys(array_map('strval', $opt['codes']), true) : null;   // only these accounts
 
         $byDate = function ($q, string $dateCol) use ($type, $from, $to) {
             if ($type === 'DR') $q->whereBetween($dateCol, [$from, $to]);
@@ -939,8 +942,9 @@ class ReportController extends SalesController
                 'declared_month' => (string) $src->declared_month,
             ];
         };
-        $add = function (array $b, $code, string $name, float $dr, float $cr, ?string $jrnl = null) use (&$rows) {
+        $add = function (array $b, $code, string $name, float $dr, float $cr, ?string $jrnl = null) use (&$rows, $keepCodes) {
             if ($dr == 0 && $cr == 0) return;
+            if ($keepCodes && !isset($keepCodes[(string) ($code ?: 0)])) return;
             $row = $b + [
                 'account_code' => (string) ($code ?: 0),
                 'account_name' => $name,
@@ -1115,6 +1119,7 @@ class ReportController extends SalesController
                     if ($type === 'DE') $q->whereDate('created_at', $from);
                 })
                 ->when(!$withClosing, fn ($q) => $q->where('jv_no', 'not like', self::CLOSING_PREFIX . '%'))
+                ->when($keepCodes, fn ($q) => $q->whereIn('account_code', array_keys($keepCodes)))
                 ->get(array_merge(['id', 'added_by', 'jv_no', 'account_code', 'debit', 'credit', 'remarks', 'transaction_date', 'declared_month', 'created_at'],
                     Schema::hasColumn(self::GJ_TABLE, 'entry_type') ? ['entry_type'] : []));
             $depJvs = $this->gjDepreciationJvs($ids);
@@ -1166,15 +1171,10 @@ class ReportController extends SalesController
         if (!$ids) return response()->json(['rows' => [], 'branches' => [], 'beginning' => (object) []]);
 
         // General Ledger is the only report that shows the Closing Entry (CE-…)
-        $rows = $this->ledgerEntries($ids, $d['filter_type'], $d['from'], $d['to'] ?? $d['from'], ['closing' => true]);
-        $beginning = $this->glBeginning($ids, $d['filter_type'], $d['from']);
-
         $codes = $this->accountCodesParam($d['account_code'] ?? '');
-        if ($codes) {
-            $keep = array_fill_keys($codes, true);
-            $rows = array_values(array_filter($rows, fn ($r) => isset($keep[(string) $r['account_code']])));
-            $beginning = array_intersect_key($beginning, $keep);
-        }
+        $rows = $this->ledgerEntries($ids, $d['filter_type'], $d['from'], $d['to'] ?? $d['from'], ['closing' => true, 'codes' => $codes]);
+        $beginning = $this->glBeginning($ids, $d['filter_type'], $d['from']);
+        if ($codes) $beginning = array_intersect_key($beginning, array_fill_keys($codes, true));
         // running balance per account: beginning + debit − credit, line by line (rows are sorted by account, date)
         $run = [];
         $rows = array_map(function ($r) use (&$run, $beginning) {
@@ -1233,23 +1233,20 @@ class ReportController extends SalesController
 
         if ($type === 'DM') {
             $prevMonth = Carbon::createFromFormat('Y-m-d', "{$fromMonth}-01")->subMonth()->format('Y-m');
-            $before = $startMonth <= $prevMonth
-                ? $this->ledgerEntries($ids, 'DM', $startMonth, $prevMonth, ['closing' => true, 'lite' => true])
-                : [];
+            $before = $startMonth <= $prevMonth ? $this->ledgerTotals($ids, 'DM', $startMonth, $prevMonth) : [];
         } else {                                                    // DR / DE: by transaction date
             $fromDate = substr($from, 0, 10);
             if (strlen($fromDate) === 7) $fromDate .= '-01';
             $prevDate = Carbon::parse($fromDate)->subDay()->format('Y-m-d');
             $startDate = "{$startMonth}-01";
-            $before = $startDate <= $prevDate
-                ? $this->ledgerEntries($ids, 'DR', $startDate, $prevDate, ['closing' => true, 'lite' => true])
-                : [];
+            $before = $startDate <= $prevDate ? $this->ledgerTotals($ids, 'DR', $startDate, $prevDate) : [];
         }
-        foreach ($before as $e) $add($e['account_code'], $e['debit'] ?? 0, $e['credit'] ?? 0);
+        foreach ($before as $code => [$dr, $cr]) $add($code, $dr, $cr);
 
         // names for accounts that only have a beginning balance
         $names = ChartsOfAccount::whereIn('added_by', $ids)->pluck('account_name', 'account_code');
-        foreach ($before as $e) if (!isset($names[$e['account_code']])) $names[$e['account_code']] = $e['account_name'] ?? '';
+        $names['21910'] ??= 'Withholding Tax';
+        $names['0'] ??= 'No Account Code Settings';
 
         $out = [];
         ksort($bal, SORT_STRING);
@@ -1260,6 +1257,106 @@ class ReportController extends SalesController
                 'debit' => $v > 0 ? $v : 0.0, 'credit' => $v < 0 ? -$v : 0.0];
         }
         return $out;
+    }
+    private function ledgerTotals(array $ids, string $type, string $from, string $to): array
+    {
+        $tot = [];
+        $add = function ($code, $dr, $cr) use (&$tot) {
+            $dr = (float) $dr;
+            $cr = (float) $cr;
+            if ($dr == 0 && $cr == 0) return;
+            $code = (string) ($code ?: 0);
+            $tot[$code] ??= [0.0, 0.0];
+            $tot[$code][0] += $dr;
+            $tot[$code][1] += $cr;
+        };
+        $byDate = function ($q, string $dateCol) use ($type, $from, $to) {
+            if ($type === 'DM') $q->whereBetween('declared_month', [$from, $to]);
+            else $q->whereBetween($dateCol, [$from, $to]);
+        };
+        $pos = fn (string $col) => "SUM(CASE WHEN `{$col}` > 0 THEN `{$col}` ELSE 0 END)";
+        $items = Items::whereIn('added_by', $ids)
+            ->get(['id', 'input_vat_account', 'output_vat_account', 'gl_cost_of_sales_account'])->keyBy('id');
+        $itemCode = fn ($itemId, string $field) => ($items[$itemId]->{$field} ?? null) ?: 0;
+
+        /* ---------- Sales invoices ---------- */
+        $invM = fn () => SalesInvoiceMaster::whereIn('added_by', $ids)
+            ->where('invoice_status_id', '<>', 5)->where('trans_type', 'posted')
+            ->where(fn ($q) => $byDate($q, 'transaction_date'));
+        foreach ($invM()->where('grand_total', '>', 0)->groupBy('account_code')
+                     ->selectRaw('account_code, SUM(grand_total) AS t')->toBase()->get() as $r) {
+            $add($r->account_code, $r->t, 0);
+        }
+        $w = $invM()->selectRaw($pos('2307_it') . ' AS it, ' . $pos('2307_vt') . ' AS vt')->toBase()->first();
+        $add(21910, (float) ($w->it ?? 0) + (float) ($w->vt ?? 0), 0);
+
+        foreach (SalesInvoiceDetail::whereIn('added_by', $ids)
+                     ->where('invoice_status_id', '<>', 5)->where('trans_type', 'posted')
+                     ->whereIn('invoice_no', $invM()->select('invoice_no')->toBase())
+                     ->groupBy('item_id', 'account_code')
+                     ->selectRaw('item_id, account_code, ' . $pos('input_vat') . ' AS vat,
+                         SUM(COALESCE(net_of_vat,0) + COALESCE(vat_exempt,0) + COALESCE(non_vat,0)
+                             + COALESCE(zero_rated,0) * COALESCE(NULLIF(ex_rate,0),1)) AS rev, ' . $pos('total_cost') . ' AS cost')
+                     ->toBase()->get() as $r) {
+            $add($itemCode($r->item_id, 'output_vat_account'), 0, $r->vat);           // Output VAT
+            $add($r->account_code, 0, $r->rev);                                       // revenue
+            $add($itemCode($r->item_id, 'gl_cost_of_sales_account'), 0, $r->cost);   // COG (same as ledgerEntries)
+        }
+
+        /* ---------- Collections (RV) ---------- */
+        $rvM = fn () => RVoucherMaster::whereIn('added_by', $ids)->where(fn ($q) => $byDate($q, 'rv_date'));
+        foreach ($rvM()->where('sub_total', '>', 0)->groupBy('bank')
+                     ->selectRaw('bank, SUM(sub_total) AS t')->toBase()->get() as $r) {
+            $add($r->bank, $r->t, 0);
+        }
+        $w = $rvM()->selectRaw($pos('2307_it') . ' AS it, ' . $pos('2307_vt') . ' AS vt')->toBase()->first();
+        $add(21910, (float) ($w->it ?? 0) + (float) ($w->vt ?? 0), 0);
+        foreach (RVoucherDetail::whereIn('added_by', $ids)->where(fn ($q) => $byDate($q, 'rv_date'))
+                     ->where('sub_total', '>', 0)->groupBy('account_code')
+                     ->selectRaw('account_code, SUM(sub_total) AS t')->toBase()->get() as $r) {
+            $add($r->account_code, 0, $r->t);
+        }
+
+        /* ---------- Purchases / Expenses (AP) ---------- */
+        $apM = fn () => PurchaseExpenseMaster::whereIn('added_by', $ids)->active()->where('record_status', 'posted')
+            ->where('grand_total', '>', 0)->where(fn ($q) => $byDate($q, 'transaction_date'));
+        foreach ($apM()->groupBy('account_code')->selectRaw('account_code, SUM(grand_total) AS t')->toBase()->get() as $r) {
+            $add($r->account_code, 0, $r->t);
+        }
+        $w = $apM()->selectRaw($pos('2307_it') . ' AS it, ' . $pos('2307_vt') . ' AS vt')->toBase()->first();
+        $add(21910, 0, (float) ($w->it ?? 0) + (float) ($w->vt ?? 0));
+        foreach (PurchaseExpenseDetail::whereIn('added_by', $ids)->active()->where('record_status', 'posted')
+                     ->whereIn('invoice_no', $apM()->select('invoice_no')->toBase())
+                     ->groupBy('item_id', 'account_code')
+                     ->selectRaw('item_id, account_code, ' . $pos('input_vat') . ' AS vat,
+                         SUM(COALESCE(net_of_vat,0) + COALESCE(vat_exempt,0) + COALESCE(non_vat,0) + COALESCE(zero_rated,0)) AS cost')
+                     ->toBase()->get() as $r) {
+            $add($itemCode($r->item_id, 'input_vat_account'), $r->vat, 0);
+            $add($r->account_code, $r->cost, 0);
+        }
+
+        /* ---------- Receiving (GRN) ---------- */
+        $grnM = fn () => GRNMaster::whereIn('receive_by', $ids)->where(fn ($q) => $byDate($q, 'grn_date'));
+        $w = $grnM()->selectRaw('SUM(grand_total) AS t, ' . $pos('2307_it') . ' AS it, ' . $pos('2307_vt') . ' AS vt')->toBase()->first();
+        $add(21100, 0, (float) ($w->t ?? 0));
+        $add(21910, 0, (float) ($w->it ?? 0) + (float) ($w->vt ?? 0));
+        foreach (GRNDetail::whereIn('grn_no', $grnM()->select('grn_no')->toBase())
+                     ->groupBy('item_id', 'account_code')
+                     ->selectRaw('item_id, account_code, ' . $pos('input_vat') . ' AS vat,
+                         SUM(COALESCE(net_of_vat,0) + COALESCE(vat_exempt,0) + COALESCE(non_vat,0) + COALESCE(zero_rated,0)) AS cost')
+                     ->toBase()->get() as $r) {
+            $add($itemCode($r->item_id, 'input_vat_account'), $r->vat, 0);
+            $add($r->account_code, $r->cost, 0);
+        }
+
+        /* ---------- General Journal (closing entries included) ---------- */
+        foreach (DB::table(self::GJ_TABLE)->whereIn('added_by', $ids)->where(fn ($q) => $byDate($q, 'transaction_date'))
+                     ->groupBy('account_code')
+                     ->selectRaw('account_code, SUM(COALESCE(debit,0)) AS d, SUM(COALESCE(credit,0)) AS c')->get() as $r) {
+            $add($r->account_code, $r->d, $r->c);
+        }
+
+        return $tot;
     }
     private function accountCodesParam($value): array
     {
@@ -2828,10 +2925,13 @@ class ReportController extends SalesController
     // 2307 rows: [pid, atc, doc, base, tax]
     private function esWithheld(string $kind, array $ids, callable $period)
     {
-        $pick = function ($q, string $table, string $pid, string $tax, string $atc, string $month, string $doc, string $date = 'transaction_date') use ($period) {
+        // + ref / module: the record behind each line, so the report can open it (Sales / Purchases / Expenses / Receive Inventory)
+        $pick = function ($q, string $table, string $pid, string $tax, string $atc, string $month, string $doc, string $date = 'transaction_date',
+                          string $ref = 'invoice_no', string $mod = "'sales'") use ($period) {
             if (!Schema::hasColumn($table, $tax)) return collect();
             return $period($q->where($tax, '>', 0), $month)
-                ->selectRaw("`{$pid}` AS pid, `{$atc}` AS atc, {$doc} AS doc, `{$date}` AS dt, COALESCE(sub_total,0) AS base, `{$tax}` AS tax")
+                ->selectRaw("`{$pid}` AS pid, `{$atc}` AS atc, {$doc} AS doc, `{$date}` AS dt, COALESCE(sub_total,0) AS base, `{$tax}` AS tax,
+                    `{$ref}` AS ref, {$mod} AS module")
                 ->get();
         };
  
@@ -2842,10 +2942,12 @@ class ReportController extends SalesController
             'VT' => $pick($sales(), 't_sales_invoice_master', 'customer_id', '2307_vt', 'atc_vt_id', '2307_vt_declared_month', 'document_no'),
             default => $pick(
                 DB::table('t_purchase_expense_master')->whereIn('added_by', $ids)->where('invoice_status_id', '<>', 5)->where('record_status', 'posted'),
-                't_purchase_expense_master', 'vendor_id', '2307_it', 'atc_it_id', '2307_it_declared_month', 'document_no'
+                't_purchase_expense_master', 'vendor_id', '2307_it', 'atc_it_id', '2307_it_declared_month', 'document_no',
+                'transaction_date', 'invoice_no', "CASE WHEN LOWER(trans_type) = 'expenses' THEN 'expenses' ELSE 'purchases' END"
             )->concat($pick(
                 DB::table('t_grn_master')->whereIn('receive_by', $ids)->where('grn_status_id', '<>', 5),
-                't_grn_master', 'vendor_id', '2307_it', 'atc_it_id', '2307_it_declared_month', 'ref_data', 'grn_date'
+                't_grn_master', 'vendor_id', '2307_it', 'atc_it_id', '2307_it_declared_month', 'ref_data', 'grn_date',
+                'grn_no', "'grn'"
             )),
         };
     }
@@ -3037,6 +3139,7 @@ class ReportController extends SalesController
                     $a = $atc[$r->atc] ?? null;
                     $rows[] = ['tin' => $v['tin'], 'doc' => $r->doc, 'date' => $D($r->dt ?? null), 'branch' => $v['branch'], 'name' => $v['name'],
                         'atc' => $a->name ?? '', 'base' => round($r->base, 2), 'rate' => round($this->esPct($a->rate ?? 0), 2), 'tax' => round($r->tax, 2),
+                        '_ref' => $r->ref ?? null, '_module' => $r->module ?? null,
                         '_tin_raw' => $v['tin_raw'], '_name_raw' => $v['name_raw']];
                 }
                 $totals = ['base' => round(array_sum(array_column($rows, 'base')), 2), 'tax' => round(array_sum(array_column($rows, 'tax')), 2)];

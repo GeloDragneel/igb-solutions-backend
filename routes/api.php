@@ -52,6 +52,10 @@ use App\Http\Controllers\Api\ClientTicketController;
 use App\Http\Controllers\Api\ClientDocumentController;
 use App\Http\Controllers\Api\InventorySettingsController;
 use App\Http\Controllers\Api\AiAgentController;
+use App\Http\Controllers\Api\AccountBeginningController;
+use App\Http\Controllers\Api\BankReconController;
+use App\Http\Controllers\Api\CourierController;
+use App\Http\Controllers\Api\TransactionImageController;
 use Illuminate\Support\Facades\Route;
 
 Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
@@ -139,6 +143,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/products/{id}/units', [ProductController::class, 'productUnits'])->whereNumber('id');
     Route::get('/products/{id}/price-history', [ProductController::class, 'priceHistory'])->whereNumber('id');
     Route::get('/products/{id}/image', [ProductController::class, 'productImage'])->whereNumber('id');
+    Route::get('/products/{id}/images', [ProductController::class, 'productImages'])->whereNumber('id');
+    Route::get('/products/{id}/images/{imageId}', [ProductController::class, 'productImageFile'])->whereNumber(['id', 'imageId']);
+    Route::get('/products/{id}/details', [ProductController::class, 'productClassDetails'])->whereNumber('id');
 
     Route::get('/journals/sales', [ReportController::class, 'salesJournal']);
     Route::get('/journals/purchases', [ReportController::class, 'purchasesJournal']);
@@ -234,6 +241,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/purchases/{id}/ticket', [PurchaseController::class, 'apTicket'])->whereNumber('id');
     Route::post('/purchases/{id}/audit', [PurchaseController::class, 'apAudit'])->whereNumber('id');
     Route::post('/purchases/{id}/post', [PurchaseController::class, 'apPost'])->whereNumber('id');
+    Route::put('/purchases/{id}', [PurchaseController::class, 'apUpdate'])->whereNumber('id');
     
     // ---------- Expenses ----------
     Route::get('/expenses/lookups', [ExpenseController::class, 'apLookups']);
@@ -254,6 +262,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/expenses/{id}/ticket', [ExpenseController::class, 'apTicket'])->whereNumber('id');
     Route::post('/expenses/{id}/audit', [ExpenseController::class, 'apAudit'])->whereNumber('id');
     Route::post('/expenses/{id}/post', [ExpenseController::class, 'apPost'])->whereNumber('id');
+    Route::put('/expenses/{id}', [ExpenseController::class, 'apUpdate'])->whereNumber('id');
 
     // ---------- Purchase Orders (Purchases tab) ----------
     Route::get('/purchase-orders', [PurchaseOrderController::class, 'poIndex']);
@@ -887,6 +896,35 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/ai/agents/analyst', [AiAgentController::class, 'analyst']);
     Route::get('/ai/agents/auditor', [AiAgentController::class, 'auditor']);
 
+    Route::get('/accounts/beginning', [AccountBeginningController::class, 'index']);
+    Route::post('/accounts/beginning', [AccountBeginningController::class, 'save']);
+
+    Route::get('/banking/recon', [BankReconController::class, 'index']);
+    Route::get('/banking/recon/transactions', [BankReconController::class, 'transactions']);
+    Route::post('/banking/recon', [BankReconController::class, 'save']);
+    Route::get('/banking/recon/{id}', [BankReconController::class, 'report'])->whereNumber('id');
+    Route::delete('/banking/recon/{id}', [BankReconController::class, 'destroy'])->whereNumber('id');
+    Route::post('/banking/recon/statement', [BankReconController::class, 'statement']);
+
+    Route::get('/couriers', [CourierController::class, 'index']);
+    Route::post('/couriers', [CourierController::class, 'store']);
+    Route::put('/couriers/{id}', [CourierController::class, 'update'])->whereNumber('id');
+    Route::delete('/couriers/{id}', [CourierController::class, 'destroy'])->whereNumber('id');
+
+    Route::get('/trans-images/{module}/{id}', [\App\Http\Controllers\Api\TransactionImageController::class, 'tiIndex'])
+        ->where(['module' => 'sales|purchases|expenses|purchase-orders', 'id' => '[0-9]+']);
+    Route::post('/trans-images/{module}/{id}', [\App\Http\Controllers\Api\TransactionImageController::class, 'tiStore'])
+        ->where(['module' => 'sales|purchases|expenses|purchase-orders', 'id' => '[0-9]+']);
+    Route::get('/trans-images/{module}/{id}/{imageId}', [\App\Http\Controllers\Api\TransactionImageController::class, 'tiShow'])
+        ->where(['module' => 'sales|purchases|expenses|purchase-orders', 'id' => '[0-9]+', 'imageId' => '[0-9]+']);
+    Route::delete('/trans-images/{module}/{id}/{imageId}', [\App\Http\Controllers\Api\TransactionImageController::class, 'tiDestroy'])
+        ->where(['module' => 'sales|purchases|expenses|purchase-orders', 'id' => '[0-9]+', 'imageId' => '[0-9]+']);
+
+    Route::get('/couriers', [\App\Http\Controllers\Api\CourierController::class, 'courierIndex']);
+    Route::post('/couriers', [\App\Http\Controllers\Api\CourierController::class, 'courierStore']);
+    Route::put('/couriers/{id}', [\App\Http\Controllers\Api\CourierController::class, 'courierUpdate'])->whereNumber('id');
+    Route::delete('/couriers/{id}', [\App\Http\Controllers\Api\CourierController::class, 'courierDestroy'])->whereNumber('id');
+    
     require __DIR__ . '/api_messenger.php';
 });
 

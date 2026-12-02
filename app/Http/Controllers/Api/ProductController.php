@@ -11,6 +11,8 @@ use App\Models\SalesInvoiceDetail;
 use App\Models\TaxType;
 use App\Models\UnitType;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
@@ -49,6 +51,16 @@ class ProductController extends SalesController
             'output_vat_account'       => $i->output_vat_account,
             'minimum_stock'            => $i->minimum_stock,
             'reorder_quantity'         => $i->reorder_quantity,
+            'life_type'                => $i->life_type ?: 'infinite',
+            'life_date'                => $i->life_date ? substr((string) $i->life_date, 0, 10) : null,
+            'life_value'               => $i->life_value,
+            'life_unit'                => $i->life_unit,
+            'serial_label'             => $i->serial_label,
+            'warranty_value'           => $i->warranty_value,
+            'warranty_unit'            => $i->warranty_unit,
+            'service_rate'             => $i->service_rate,
+            'service_duration_value'   => $i->service_duration_value !== null ? (float) $i->service_duration_value : null,
+            'service_duration_unit'    => $i->service_duration_unit,
         ])->values());
     }
 
@@ -78,14 +90,55 @@ class ProductController extends SalesController
         );
     }
 
-    /* GET /api/products/{id}/price-history */
+    /* GET /api/products/{id}/price-history
+       each price change + the cost on the Purchase Orders (t_porder_*) at that time and the profit margin:
+         cost      = unit price on the latest PO (not VOID) of this item dated on / before the price change
+         margin    = price − cost          margin_pct = margin ÷ price × 100        (no PO yet → null) */
     public function priceHistory(Request $request, int $id)
     {
         if (!$this->ownItem($request, $id)) return response()->json(['message' => 'Product not found.'], 404);
 
+        $pos = Schema::hasTable('t_porder_detail')
+            ? DB::table('t_porder_detail as D')
+                ->join('t_porder_master as M', 'M.id', '=', 'D.po_master_id')
+                ->where('D.item_id', $id)
+                ->where(fn ($q) => $q->whereNull('M.po_status_id')->orWhere('M.po_status_id', '<>', 5))   // 5 = VOID
+                ->whereNotNull('M.po_date')
+                ->orderBy('M.po_date')->orderBy('D.id')
+                ->get(['M.po_date', 'M.po_number', 'D.price'])
+                ->map(fn ($p) => ['date' => substr((string) $p->po_date, 0, 10), 'po' => $p->po_number, 'cost' => (float) $p->price])
+                ->values()->all()
+            : [];
+
+        // latest PO cost on or before a date (POs are sorted by date)
+        $costAt = function (?string $date) use ($pos) {
+            $hit = null;
+            $day = substr((string) $date, 0, 10);
+            foreach ($pos as $p) {
+                if ($p['date'] > $day) break;
+                $hit = $p;
+            }
+            return $hit;
+        };
+
         return response()->json(
             PriceHistory::where('item_id', $id)->orderByDesc('id')->get(['price', 'created_at'])
-                ->map(fn ($h) => ['price' => (float) $h->price, 'date' => $h->created_at?->format('Y-m-d H:i:s')])
+                ->map(function ($h) use ($costAt) {
+                    $date  = $h->created_at?->format('Y-m-d H:i:s');
+                    $price = (float) $h->price;
+                    $po    = $costAt($date);
+                    $cost  = $po ? round($po['cost'], 4) : null;
+                    $margin = $cost !== null ? round($price - $cost, 4) : null;
+                    return [
+                        'price'      => $price,
+                        'date'       => $date,
+                        'cost'       => $cost,
+                        'po_number'  => $po['po'] ?? null,
+                        'po_date'    => $po['date'] ?? null,
+                        'margin'     => $margin,
+                        'margin_pct' => $margin !== null && $price > 0 ? round($margin / $price * 100, 2) : null,
+                    ];
+                })
         );
     }
 
@@ -116,6 +169,38 @@ class ProductController extends SalesController
             'units.*.value'            => ['nullable', 'numeric'],
             'units.*.price'            => ['nullable', 'numeric', 'min:0'],
             'units.*.cost'             => ['nullable', 'numeric', 'min:0'],
+            // item life
+            'life_type'                => ['nullable', 'in:infinite,date,duration'],
+            'life_date'                => ['nullable', 'required_if:life_type,date', 'date'],
+            'life_value'               => ['nullable', 'required_if:life_type,duration', 'integer', 'min:1'],
+            'life_unit'                => ['nullable', 'required_if:life_type,duration', 'in:days,weeks,months,years'],
+            // images: kept order; existing ids or "new:N" (N = index in images[]) · thumbnail = one of them
+            'image_order'              => ['nullable', 'array'],
+            'image_order.*'            => ['string', 'max:20'],
+            'image_thumb'              => ['nullable', 'string', 'max:20'],
+            // per Item Class
+            'serial_label'             => ['nullable', 'string', 'max:30'],
+            'warranty_value'           => ['nullable', 'integer', 'min:0'],
+            'warranty_unit'            => ['nullable', 'in:days,months,years'],
+            'service_rate'             => ['nullable', 'string', 'max:20'],
+            'service_duration_value'   => ['nullable', 'numeric', 'min:0'],
+            'service_duration_unit'    => ['nullable', 'in:minutes,hours,days'],
+            'variants'                 => ['nullable', 'array', 'max:500'],
+            'variants.*.id'            => ['nullable', 'integer'],
+            'variants.*.size'          => ['nullable', 'string', 'max:50'],
+            'variants.*.color'         => ['nullable', 'string', 'max:50'],
+            'variants.*.sku'           => ['nullable', 'string', 'max:100'],
+            'variants.*.price'         => ['nullable', 'numeric', 'min:0'],
+            'variants.*.is_active'     => ['nullable', 'boolean'],
+            'serials'                  => ['nullable', 'array', 'max:10000'],
+            'serials.*.id'             => ['nullable', 'integer'],
+            'serials.*.serial_no'      => ['required', 'string', 'max:100'],
+            'serials.*.status'         => ['nullable', 'in:In stock,Sold,Defective,Returned'],
+            'serials.*.remarks'        => ['nullable', 'string', 'max:255'],
+            'components'               => ['nullable', 'array', 'max:200'],
+            'components.*.id'          => ['nullable', 'integer'],
+            'components.*.component_item_id' => ['required', 'integer', 'min:1'],
+            'components.*.quantity'    => ['required', 'numeric', 'gt:0'],
         ];
     }
 
@@ -129,6 +214,13 @@ class ProductController extends SalesController
             'item_class_id.min'              => 'Item Class is required',
             'units.*.unit_type_id.required'  => 'Choose a unit for every unit row.',
             'units.*.unit_type_id.min'       => 'Choose a unit for every unit row.',
+            'life_date.required_if'          => 'Choose the expiration date.',
+            'life_value.required_if'         => 'Enter how long the item lasts.',
+            'life_value.min'                 => 'Item life must be at least 1.',
+            'life_unit.required_if'          => 'Choose days, weeks, months or years.',
+            'serials.*.serial_no.required'   => 'A serial number row is empty.',
+            'components.*.component_item_id.required' => 'Pick the item on every component row.',
+            'components.*.quantity.gt'       => 'Component quantity must be more than 0.',
         ];
     }
 
@@ -151,8 +243,10 @@ class ProductController extends SalesController
 
         $request->validate([
             'data'  => ['required', 'json'],
-            'image' => ['nullable', 'image', 'max:5120'],
-        ]);
+            'image'    => ['nullable', 'image', 'max:5120'],
+            'images'   => ['nullable', 'array', 'max:20'],
+            'images.*' => ['image', 'max:5120'],
+        ], ['images.*.image' => 'Every file must be an image.', 'images.*.max' => 'Each image must be 5 MB or less.', 'images.max' => 'Up to 20 images only.']);
 
         $d = Validator::make(
             json_decode($request->input('data'), true) ?? [],
@@ -164,6 +258,9 @@ class ProductController extends SalesController
         if (!$item) return response()->json(['message' => 'Product not found.'], 404);
 
         $units = collect($d['units'] ?? []);
+
+        // per Item Class: no duplicate serials / variants · components must be your own products (not this one)
+        if ($err = $this->pcCheck($d, $addedBy, $id)) return response()->json(['message' => $err], 422);
 
         (new Items)->getConnection()->transaction(function () use ($item, $d, $units, $addedBy) {
             $item->forceFill([
@@ -180,6 +277,16 @@ class ProductController extends SalesController
                 'output_vat_account'       => $d['output_vat_account'] ?? null,
                 'minimum_stock'            => $d['minimum_stock'] ?? 0,
                 'reorder_quantity'         => $d['reorder_quantity'] ?? 0,
+                'life_type'                => $d['life_type'] ?? 'infinite',
+                'life_date'                => ($d['life_type'] ?? '') === 'date' ? $d['life_date'] : null,
+                'life_value'               => ($d['life_type'] ?? '') === 'duration' ? $d['life_value'] : null,
+                'life_unit'                => ($d['life_type'] ?? '') === 'duration' ? $d['life_unit'] : null,
+                'serial_label'             => $d['serial_label'] ?? null,
+                'warranty_value'           => $d['warranty_value'] ?? null,
+                'warranty_unit'            => $d['warranty_unit'] ?? null,
+                'service_rate'             => $d['service_rate'] ?? null,
+                'service_duration_value'   => $d['service_duration_value'] ?? null,
+                'service_duration_unit'    => $d['service_duration_unit'] ?? null,
                 // first unit = default unit / price used on invoices
                 'unit_type_id'             => $units->first()['unit_type_id'] ?? $item->unit_type_id,
                 'price'                    => $units->first()['price'] ?? ($item->price ?? 0),
@@ -214,11 +321,32 @@ class ProductController extends SalesController
                 }
             }
             ProductUnit::where('product_id', $item->id)->whereNotIn('id', $keep ?: [0])->delete();
+
+            // per Item Class (only the list the popup sent is changed)
+            if (array_key_exists('variants', $d)) {
+                $this->pcSync('m_item_variants', $item->id, $addedBy, $d['variants'] ?? [], fn ($r, $i) => [
+                    'size' => $r['size'] ?? null, 'color' => $r['color'] ?? null, 'sku' => $r['sku'] ?? null,
+                    'price' => $r['price'] ?? null, 'is_active' => !empty($r['is_active']) ? 1 : 0, 'sort_order' => $i,
+                ]);
+            }
+            if (array_key_exists('serials', $d)) {
+                $this->pcSync('m_item_serials', $item->id, $addedBy, $d['serials'] ?? [], fn ($r) => [
+                    'serial_no' => trim($r['serial_no']), 'status' => $r['status'] ?? 'In stock', 'remarks' => $r['remarks'] ?? null,
+                ]);
+            }
+            if (array_key_exists('components', $d)) {
+                $this->pcSync('m_item_components', $item->id, $addedBy, $d['components'] ?? [], fn ($r, $i) => [
+                    'component_item_id' => (int) $r['component_item_id'], 'quantity' => $r['quantity'], 'sort_order' => $i,
+                ]);
+            }
         });
 
-        // image (old Product_Image/{UserID}_{ID}.webp)
+        // images: thumbnail + slides (m_item_images). Only when the popup sent image_order (other pages keep the old single image)
         $imageError = null;
-        if ($request->hasFile('image')) {
+        if (array_key_exists('image_order', $d)) {
+            $imageError = $this->saveImages($request, $item->id, $addedBy, $d['image_order'] ?? [], $d['image_thumb'] ?? null);
+        } elseif ($request->hasFile('image')) {
+            // old single image (Product_Image/{UserID}_{ID})
             try {
                 Storage::disk('s3')->putFileAs('Product_Image', $request->file('image'), "{$addedBy}_{$item->id}");
             } catch (\Throwable $e) {
@@ -234,6 +362,180 @@ class ProductController extends SalesController
         ]);
     }
 
+    /* ---------- images (thumbnail + slides) ---------- */
+
+    private function imgs()
+    {
+        return DB::connection((new Items)->getConnectionName())->table('m_item_images');
+    }
+
+    private function legacyKey(int $addedBy, int $id): ?string
+    {
+        try {
+            $disk = Storage::disk('s3');
+            foreach (["Product_Image/{$addedBy}_{$id}", "Product_Image/{$addedBy}_{$id}.webp"] as $key) {
+                if ($disk->exists($key)) return $key;
+            }
+        } catch (\Throwable $e) {
+            report($e);
+        }
+        return null;
+    }
+
+    /** image_order: ["12", "new:0", "0" (= old single image), ...]  ·  image_thumb: one of those */
+    private function saveImages(Request $request, int $itemId, int $addedBy, array $order, ?string $thumb): ?string
+    {
+        $files = $request->file('images', []);
+        $existing = $this->imgs()->where('item_id', $itemId)->where('added_by', $addedBy)->get()->keyBy('id');
+        $hadRows = $existing->isNotEmpty();
+        $keepIds = [];
+        $failed = 0;
+        $pos = 0;
+        $thumbId = null;
+
+        foreach ($order as $tok) {
+            $id = null;
+            if (str_starts_with($tok, 'new:')) {
+                $file = $files[(int) substr($tok, 4)] ?? null;
+                if (!$file) continue;
+                try {
+                    $ext = strtolower($file->getClientOriginalExtension() ?: $file->extension() ?: 'jpg');
+                    $key = Storage::disk('s3')->putFileAs('Product_Image', $file, "{$addedBy}_{$itemId}_" . uniqid() . ".{$ext}");
+                    if (!$key) throw new \RuntimeException('upload failed');
+                    $id = $this->imgs()->insertGetId(['item_id' => $itemId, 'added_by' => $addedBy, 'path' => $key, 'sort_order' => $pos, 'is_thumbnail' => 0, 'created_at' => now(), 'updated_at' => now()]);
+                } catch (\Throwable $e) {
+                    report($e);
+                    $failed++;
+                    continue;
+                }
+            } elseif ($tok === '0') {
+                // the old single image becomes a row (the file stays where it is)
+                if ($hadRows || !($key = $this->legacyKey($addedBy, $itemId))) continue;
+                $id = $this->imgs()->insertGetId(['item_id' => $itemId, 'added_by' => $addedBy, 'path' => $key, 'sort_order' => $pos, 'is_thumbnail' => 0, 'created_at' => now(), 'updated_at' => now()]);
+            } elseif ($existing->has((int) $tok)) {
+                $id = (int) $tok;
+                $this->imgs()->where('id', $id)->update(['sort_order' => $pos, 'updated_at' => now()]);
+            }
+            if (!$id) continue;
+            $keepIds[] = $id;
+            if ($tok === $thumb) $thumbId = $id;
+            $pos++;
+        }
+
+        // removed in the popup → delete rows + files
+        $gone = $existing->keys()->diff($keepIds);
+        if ($gone->isNotEmpty()) {
+            try { Storage::disk('s3')->delete($existing->only($gone->all())->pluck('path')->all()); } catch (\Throwable $e) { report($e); }
+            $this->imgs()->whereIn('id', $gone->all())->delete();
+        }
+        // old single image removed (it was never a row)
+        if (!$hadRows && !in_array('0', $order, true) && ($key = $this->legacyKey($addedBy, $itemId))) {
+            try { Storage::disk('s3')->delete($key); } catch (\Throwable $e) { report($e); }
+        }
+
+        // thumbnail = the one picked in Media (the others are slides)
+        $this->imgs()->where('item_id', $itemId)->update(['is_thumbnail' => 0]);
+        if ($thumbId) $this->imgs()->where('id', $thumbId)->update(['is_thumbnail' => 1]);
+
+        return $failed ? "Product saved, but {$failed} image" . ($failed === 1 ? '' : 's') . ' failed to upload.' : null;
+    }
+
+    /* GET /api/products/{id}/images   → [{ id, is_thumbnail }]  (id 0 = the old single image) */
+    public function productImages(Request $request, int $id)
+    {
+        $addedBy = $this->addedByFor($request);
+        if (!$this->ownItem($request, $id)) return response()->json(['message' => 'Product not found.'], 404);
+
+        $rows = $this->imgs()->where('item_id', $id)->where('added_by', $addedBy)
+            ->orderBy('sort_order')->orderBy('id')->get(['id', 'is_thumbnail']);
+        if ($rows->isEmpty()) {
+            return response()->json($this->legacyKey($addedBy, $id) ? [['id' => 0, 'is_thumbnail' => true]] : []);
+        }
+        return response()->json($rows->map(fn ($r) => ['id' => $r->id, 'is_thumbnail' => (bool) $r->is_thumbnail]));
+    }
+
+    /* GET /api/products/{id}/images/{imageId} */
+    public function productImageFile(Request $request, int $id, int $imageId)
+    {
+        $addedBy = $this->addedByFor($request);
+        if (!$this->ownItem($request, $id)) return response()->json(['message' => 'Product not found.'], 404);
+        if ($imageId === 0) return $this->productImage($request, $id);
+
+        $path = $this->imgs()->where('id', $imageId)->where('item_id', $id)->where('added_by', $addedBy)->value('path');
+        /** @var FilesystemAdapter $disk */
+        $disk = Storage::disk('s3');
+        return $path && $disk->exists($path) ? $disk->response($path) : response()->json(['message' => 'No image'], 404);
+    }
+
+    /* ---------- per Item Class: variants · serial numbers · components ---------- */
+
+    private function pcTable(string $table)
+    {
+        return DB::connection((new Items)->getConnectionName())->table($table);
+    }
+
+    /* GET /api/products/{id}/details → { variants, serials, components } */
+    public function productClassDetails(Request $request, int $id)
+    {
+        if (!$this->ownItem($request, $id)) return response()->json(['message' => 'Product not found.'], 404);
+        $has = fn ($t) => Schema::connection((new Items)->getConnectionName())->hasTable($t);
+
+        return response()->json([
+            'variants' => $has('m_item_variants') ? $this->pcTable('m_item_variants')->where('item_id', $id)
+                ->orderBy('sort_order')->orderBy('id')->get(['id', 'size', 'color', 'sku', 'price', 'is_active']) : [],
+            'serials' => $has('m_item_serials') ? $this->pcTable('m_item_serials')->where('item_id', $id)
+                ->orderByDesc('id')->get(['id', 'serial_no', 'status', 'remarks']) : [],
+            'components' => $has('m_item_components') ? $this->pcTable('m_item_components as C')
+                ->leftJoin('m_items as I', 'I.id', '=', 'C.component_item_id')
+                ->where('C.item_id', $id)->orderBy('C.sort_order')->orderBy('C.id')
+                ->get(['C.id', 'C.component_item_id', 'C.quantity', 'I.item_code', 'I.description', 'I.last_unit_cost']) : [],
+        ]);
+    }
+
+    /** problems in variants / serials / components before saving (null = ok) */
+    private function pcCheck(array $d, int $addedBy, ?int $id): ?string
+    {
+        $seen = [];
+        foreach ($d['variants'] ?? [] as $v) {
+            $size = trim((string) ($v['size'] ?? ''));
+            $color = trim((string) ($v['color'] ?? ''));
+            if ($size === '' && $color === '') return 'Variants: every row needs a size or a color.';
+            $k = mb_strtolower("{$size}|{$color}");
+            if (isset($seen[$k])) return 'Variants: ' . trim("{$size} / {$color}", ' /') . ' is listed twice.';
+            $seen[$k] = true;
+        }
+        $seen = [];
+        foreach ($d['serials'] ?? [] as $s) {
+            $k = mb_strtoupper(trim((string) $s['serial_no']));
+            if (isset($seen[$k])) return "Serial Numbers: {$s['serial_no']} is listed twice.";
+            $seen[$k] = true;
+        }
+        $ids = collect($d['components'] ?? [])->pluck('component_item_id')->map(fn ($x) => (int) $x);
+        if ($ids->isNotEmpty()) {
+            if ($ids->duplicates()->isNotEmpty()) return 'Components: an item is listed twice.';
+            if ($id && $ids->contains($id)) return "Components: a product can't be a component of itself.";
+            $own = Items::where('added_by', $addedBy)->whereIn('id', $ids->all())->count();
+            if ($own !== $ids->unique()->count()) return 'Components: an item was not found in your products.';
+        }
+        return null;
+    }
+
+    /** delete the rows removed in the popup, update the ones that came back (by id), add the new ones */
+    private function pcSync(string $table, int $itemId, int $addedBy, array $rows, callable $map): void
+    {
+        $have = array_map('intval', $this->pcTable($table)->where('item_id', $itemId)->pluck('id')->all());
+        $back = array_values(array_intersect($have, array_map(fn ($r) => (int) ($r['id'] ?? 0), $rows)));
+        // removed first, so a serial typed again after removing it doesn't hit the unique key
+        $this->pcTable($table)->where('item_id', $itemId)->whereNotIn('id', $back ?: [0])->delete();
+        $now = now();
+        foreach (array_values($rows) as $i => $r) {
+            $vals = $map($r, $i) + ['item_id' => $itemId, 'added_by' => $addedBy, 'updated_at' => $now];
+            $rid = (int) ($r['id'] ?? 0);
+            if ($rid && in_array($rid, $back, true)) $this->pcTable($table)->where('id', $rid)->update($vals);
+            else $this->pcTable($table)->insert($vals + ['created_at' => $now]);
+        }
+    }
+
     /* DELETE /api/products/{id} */
     public function destroyProduct(Request $request, int $id)
     {
@@ -245,13 +547,25 @@ class ProductController extends SalesController
             return response()->json(['message' => "{$item->item_code} is used in invoices. It can't be deleted."], 422);
         }
 
+        $conn = (new Items)->getConnectionName();
+        if (Schema::connection($conn)->hasTable('m_item_components')
+            && $this->pcTable('m_item_components')->where('component_item_id', $id)->exists()) {
+            return response()->json(['message' => "{$item->item_code} is a component of an Assembly. Remove it there first."], 422);
+        }
+
+        $imgPaths = $this->imgs()->where('item_id', $id)->where('added_by', $addedBy)->pluck('path')->all();
+
         (new Items)->getConnection()->transaction(function () use ($item) {
             ProductUnit::where('product_id', $item->id)->delete();
+            foreach (['m_item_variants', 'm_item_serials', 'm_item_components'] as $t) {
+                if (Schema::connection((new Items)->getConnectionName())->hasTable($t)) $this->pcTable($t)->where('item_id', $item->id)->delete();
+            }
             $item->delete();
         });
+        $this->imgs()->where('item_id', $id)->where('added_by', $addedBy)->delete();
 
         try {
-            Storage::disk('s3')->delete(["Product_Image/{$addedBy}_{$id}", "Product_Image/{$addedBy}_{$id}.webp"]);
+            Storage::disk('s3')->delete(array_merge(["Product_Image/{$addedBy}_{$id}", "Product_Image/{$addedBy}_{$id}.webp"], $imgPaths));
         } catch (\Throwable $e) {
             report($e);
         }
@@ -267,6 +581,11 @@ class ProductController extends SalesController
 
         /** @var FilesystemAdapter $disk */
         $disk = Storage::disk('s3');
+
+        // thumbnail from m_item_images, else the old single image
+        $thumb = $this->imgs()->where('item_id', $id)->where('added_by', $addedBy)
+            ->orderByDesc('is_thumbnail')->orderBy('sort_order')->value('path');
+        if ($thumb && $disk->exists($thumb)) return $disk->response($thumb);
 
         foreach (["Product_Image/{$addedBy}_{$id}", "Product_Image/{$addedBy}_{$id}.webp"] as $key) {
             if ($disk->exists($key)) return $disk->response($key);

@@ -27,7 +27,8 @@ use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
  *   Adjustment = t_inventory_adjustment (+ adds a layer at the last cost, − takes FIFO)
  *   Beginning  = t_beg_balance_product (quantity, total_cost, declared_month)
  *
- * GET /api/reports/inventory/{report}?from=2026-01-01&to=2026-12-31        → { title, sheets: [{ name, columns, rows }] }
+ * GET /api/reports/inventory/{report}?from=2026-01-01&to=2026-12-31        → { title, items, sheets: [{ name, columns, rows }] }
+ *     from / to: a date (2026-01-15) or a month (2026-01 → 1st … last day)      items=12,15 → only those items (blank = all)
  * GET /api/reports/inventory/{report}/excel?from=…&to=…                    → .xlsx (same layout as the old reports)
  */
 class InventoryReportController extends SalesController
@@ -61,13 +62,15 @@ class InventoryReportController extends SalesController
         abort_unless(isset(self::REPORTS[$report]), 404, 'Report not found.');
         [$from, $to] = $this->invPeriod($request);
         $by = $this->addedByFor($request);
-        if (!$by) return response()->json(['title' => self::REPORTS[$report]['title'], 'sheets' => []]);
+        if (!$by) return response()->json(['title' => self::REPORTS[$report]['title'], 'items' => [], 'sheets' => []]);
 
         return response()->json([
             'title'  => self::REPORTS[$report]['title'],
             'from'   => $from,
             'to'     => $to,
-            'sheets' => $this->invSheets((int) $by, $report, $from, $to),
+            // every inventory item (for the Item filter)
+            'items'  => $this->invItems((int) $by)->map(fn ($i) => ['id' => (int) $i->id, 'item_code' => (string) $i->item_code, 'description' => (string) $i->description])->values(),
+            'sheets' => $this->invSheets((int) $by, $report, $from, $to, $this->invItemFilter($request)),
         ]);
     }
 
@@ -76,7 +79,7 @@ class InventoryReportController extends SalesController
         abort_unless(isset(self::REPORTS[$report]), 404, 'Report not found.');
         [$from, $to] = $this->invPeriod($request);
         $by = (int) $this->addedByFor($request);
-        $sheets = $by ? $this->invSheets($by, $report, $from, $to) : [];
+        $sheets = $by ? $this->invSheets($by, $report, $from, $to, $this->invItemFilter($request)) : [];
 
         $ss = new Spreadsheet();
         $ss->removeSheetByIndex(0);
@@ -95,6 +98,12 @@ class InventoryReportController extends SalesController
         ])->deleteFileAfterSend(true);
     }
 
+    /** ?items=12,15 → [12, 15]   (blank = every item) */
+    private function invItemFilter(Request $request): array
+    {
+        return array_values(array_unique(array_filter(array_map('intval', explode(',', (string) $request->query('items', ''))))));
+    }
+
     private function invPeriod(Request $request): array
     {
         $d = $request->validate(['from' => ['required', 'date'], 'to' => ['required', 'date']]);
@@ -109,7 +118,13 @@ class InventoryReportController extends SalesController
     /* =====================================================================
        FIFO engine: every movement of every inventory item, up to "to"
        ===================================================================== */
+    private array $itemsCache = [];
     private function invItems(int $by)
+    {
+        return $this->itemsCache[$by] ??= $this->invItemsLoad($by);
+    }
+
+    private function invItemsLoad(int $by)
     {
         $inv = $this->firstCol('m_items', ['gl_inventory_account', 'gl_inventory_acount']);
         $cos = $this->firstCol('m_items', ['gl_cost_of_sales_account', 'gl_cost_of_sales_acount']);
@@ -190,9 +205,10 @@ class InventoryReportController extends SalesController
      *   open  = [qty, value] before "from"
      *   rows  = movements inside the period, each with cost (FIFO), remaining qty / value after it
      */
-    private function invFifo(int $by, string $from, string $to): array
+    private function invFifo(int $by, string $from, string $to, array $only = []): array
     {
         $items = $this->invItems($by);
+        if ($only) $items = $items->only($only);                         // Item filter
         $moves = $this->invMoves($by, $items->keys()->map(fn ($x) => (int) $x)->all(), $to);
         $out = [];
 
@@ -264,9 +280,9 @@ class InventoryReportController extends SalesController
        columns: [key, label, type: text|date|num|pct]
        rows:    ['kind' => group|line|total, 'cells' => [key => value]]
        ===================================================================== */
-    private function invSheets(int $by, string $report, string $from, string $to): array
+    private function invSheets(int $by, string $report, string $from, string $to, array $only = []): array
     {
-        $fifo = $this->invFifo($by, $from, $to);
+        $fifo = $this->invFifo($by, $from, $to, $only);
         return match ($report) {
             'costing'       => $this->invCosting($fifo),
             'profitability' => [$this->invProfit($fifo)],

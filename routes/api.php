@@ -925,6 +925,10 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::put('/couriers/{id}', [\App\Http\Controllers\Api\CourierController::class, 'courierUpdate'])->whereNumber('id');
     Route::delete('/couriers/{id}', [\App\Http\Controllers\Api\CourierController::class, 'courierDestroy'])->whereNumber('id');
     
+    Route::get('/classification-check', [\App\Http\Controllers\Api\ClassificationCheckController::class, 'ccMine']);
+    Route::post('/classification-check', [\App\Http\Controllers\Api\ClassificationCheckController::class, 'ccUpdate']);
+    Route::get('/classification-check/all', [\App\Http\Controllers\Api\ClassificationCheckController::class, 'ccAll']);
+
     require __DIR__ . '/api_messenger.php';
 });
 

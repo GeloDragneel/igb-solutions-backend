@@ -11,6 +11,7 @@ use App\Models\UserStaff;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+
 class BranchController extends Controller
 {
     // Designations (m_user_type ids)

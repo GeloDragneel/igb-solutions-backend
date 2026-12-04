@@ -66,7 +66,11 @@ return [
         'client_secret' => env('FACEBOOK_CLIENT_SECRET'),
         'redirect'      => env('FACEBOOK_REDIRECT_URI'),
     ],
-
+    'azure_di' => [
+        'endpoint' => env('AZURE_DI_ENDPOINT'),
+        'key'      => env('AZURE_DI_KEY'),
+        'model'    => env('AZURE_DI_MODEL', 'prebuilt-invoice'),
+    ],
     // where Google / Facebook send the browser back to (the React site)
     'frontend_url' => env('FRONTEND_URL'),
 

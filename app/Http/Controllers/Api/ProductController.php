@@ -56,6 +56,8 @@ class ProductController extends SalesController
             'life_value'               => $i->life_value,
             'life_unit'                => $i->life_unit,
             'serial_label'             => $i->serial_label,
+            'sold_by_qty'              => (int) ($i->sold_by_qty ?? 1) === 1,
+            'sold_by_amount'           => (int) ($i->sold_by_amount ?? 0) === 1,
             'warranty_value'           => $i->warranty_value,
             'warranty_unit'            => $i->warranty_unit,
             'service_rate'             => $i->service_rate,
@@ -180,6 +182,9 @@ class ProductController extends SalesController
             'image_thumb'              => ['nullable', 'string', 'max:20'],
             // per Item Class
             'serial_label'             => ['nullable', 'string', 'max:30'],
+            // Sold by: Quantity and/or Fixed amount (₱) – e.g. gas is bought by amount, not by liters
+            'sold_by_qty'              => ['nullable', 'boolean'],
+            'sold_by_amount'           => ['nullable', 'boolean'],
             'warranty_value'           => ['nullable', 'integer', 'min:0'],
             'warranty_unit'            => ['nullable', 'in:days,months,years'],
             'service_rate'             => ['nullable', 'string', 'max:20'],
@@ -282,6 +287,8 @@ class ProductController extends SalesController
                 'life_value'               => ($d['life_type'] ?? '') === 'duration' ? $d['life_value'] : null,
                 'life_unit'                => ($d['life_type'] ?? '') === 'duration' ? $d['life_unit'] : null,
                 'serial_label'             => $d['serial_label'] ?? null,
+                'sold_by_amount'           => !empty($d['sold_by_amount']) ? 1 : 0,
+                'sold_by_qty'              => (!empty($d['sold_by_qty']) || empty($d['sold_by_amount'])) ? 1 : 0,   // at least one
                 'warranty_value'           => $d['warranty_value'] ?? null,
                 'warranty_unit'            => $d['warranty_unit'] ?? null,
                 'service_rate'             => $d['service_rate'] ?? null,

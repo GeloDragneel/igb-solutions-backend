@@ -18,6 +18,7 @@ use Illuminate\Support\Facades\Schema;
  *   Route::get('/classification-check', [ClassificationCheckController::class, 'ccMine']);
  *   Route::post('/classification-check', [ClassificationCheckController::class, 'ccUpdate']);
  *   Route::get('/classification-check/all', [ClassificationCheckController::class, 'ccAll']);
+ *   Route::get('/my-compliance', [ClassificationCheckController::class, 'ccCompliance']);
  */
 class ClassificationCheckController extends SalesController
 {
@@ -112,6 +113,21 @@ class ClassificationCheckController extends SalesController
 
         DB::table('m_client')->where('client_num', $num)->update(['classification_id' => $pick['id'], 'updated_at' => now()]);
         return response()->json(['ok' => true, 'message' => "Classification updated to {$pick['name']}."]);
+    }
+
+    /* GET /my-compliance → { forms: ["0619E", "1601C", …] }  the client's Compliance (Settings → Classification & Compliance) */
+    public function ccCompliance(Request $request)
+    {
+        $num = $this->ccClientNum($request);
+        if (!$num || !Schema::hasColumn('m_client', 'compliance_ids')) return response()->json(['forms' => []]);
+        $ids = collect(DB::table('m_client')->where('client_num', $num)->pluck('compliance_ids'))
+            ->flatMap(fn ($v) => preg_split('/[^0-9]+/', (string) $v, -1, PREG_SPLIT_NO_EMPTY))->map(fn ($x) => (int) $x)->unique()->values()->all();
+        $table = collect(['m_compliance', 'm_compliances'])->first(fn ($t) => Schema::hasTable($t));
+        if (!$ids || !$table) return response()->json(['forms' => []]);
+        $col = collect(['compliance', 'name', 'description'])->first(fn ($c) => Schema::hasColumn($table, $c));
+        $forms = DB::table($table)->whereIn('id', $ids)->pluck($col)
+            ->map(fn ($c) => strtoupper(preg_replace('/[^0-9A-Za-z]/', '', (string) $c)))->filter()->unique()->values();
+        return response()->json(['forms' => $forms]);
     }
 
     /* GET /classification-check/all → { client_num: { sales, current, suggested, exceeds } } for the staff Clients page */

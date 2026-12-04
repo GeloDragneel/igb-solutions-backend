@@ -861,6 +861,8 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('sales', [PosController::class, 'sales']);
         Route::get('sales/{id}', [PosController::class, 'sale'])->whereNumber('id');
         Route::post('sales/{id}/void', [PosController::class, 'voidSale'])->whereNumber('id');
+        Route::get('items/{id}/options', [PosController::class, 'itemOptions'])->whereNumber('id');
+        Route::post('customers', [PosController::class, 'addCustomer']);
     });
 
     Route::get('/monitoring/performance/lookups', [EmployeePerformanceController::class, 'lookups']);
@@ -905,7 +907,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/banking/recon/{id}', [BankReconController::class, 'report'])->whereNumber('id');
     Route::delete('/banking/recon/{id}', [BankReconController::class, 'destroy'])->whereNumber('id');
     Route::post('/banking/recon/statement', [BankReconController::class, 'statement']);
-
+      
     Route::get('/couriers', [CourierController::class, 'index']);
     Route::post('/couriers', [CourierController::class, 'store']);
     Route::put('/couriers/{id}', [CourierController::class, 'update'])->whereNumber('id');
@@ -928,6 +930,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/classification-check', [\App\Http\Controllers\Api\ClassificationCheckController::class, 'ccMine']);
     Route::post('/classification-check', [\App\Http\Controllers\Api\ClassificationCheckController::class, 'ccUpdate']);
     Route::get('/classification-check/all', [\App\Http\Controllers\Api\ClassificationCheckController::class, 'ccAll']);
+    Route::get('/my-compliance', [\App\Http\Controllers\Api\ClassificationCheckController::class, 'ccCompliance']);
 
     require __DIR__ . '/api_messenger.php';
 });

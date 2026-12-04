@@ -29,9 +29,12 @@ class AuthController extends Controller
             $found = SocialAuthController::takeCode((string) $request->input('password'));
             if (!$found) return response()->json(['message' => 'That Google / Facebook sign-in expired or was already used. Try again.'], 422);
             [$user, $type] = $found;
+            $payload = $this->userPayload($user, $type);
+            // signed in with Google / Facebook → that account's email under the name
+            $payload['email'] = $this->socialEmail($user, $type) ?: $payload['email'];
             return response()->json([
                 'token' => $user->createToken('web-' . $type)->plainTextToken,
-                'user'  => $this->userPayload($user, $type),
+                'user'  => $payload,
             ]);
         }
 
@@ -322,6 +325,16 @@ class AuthController extends Controller
             $designationId = (int) ($emp->designation_id ?? 0);
         }
 
+        // email under the name in the header
+        //   Client → m_user_client email · Staff → m_user_staff email (else the employee's) · ClientStaff → username
+        //   no email on the login → the linked Google / Facebook email
+        $email = match ($type) {
+            'ClientStaff' => (string) $user->username,
+            'Staff'       => trim((string) ($user->email_address ?? '')) ?: trim((string) ($emp->email_address ?? '')),
+            default       => trim((string) ($user->email_address ?? '')) ?: trim((string) ($client->email_address ?? $account->email_address ?? '')),
+        };
+        if ($email === '' && $type !== 'ClientStaff') $email = (string) $this->socialEmail($user, $type);
+
         return [
             'id'             => $type === 'ClientStaff' ? (int) $user->user_client_id : $user->id,
             'login_id'       => $user->id,
@@ -332,6 +345,7 @@ class AuthController extends Controller
             'business_name'  => $businessName,
             'name'           => $displayName,
             'username'       => $user->username,
+            'email'          => $email,
             'role'           => $this->designationName($designationId, $type),
             // Team → Module List (m_user_client_staff.access_rights "1-4-15" → [1, 4, 15]); empty = every FEMS page
             'rights'         => $rights = ($type === 'ClientStaff' ? $this->clientStaffRights($user) : []),
@@ -340,6 +354,23 @@ class AuthController extends Controller
             // and their names ("Sales", "Charts of Account" … – the same names the sidebar shows)
             'right_names'    => $this->rightNames($rights),
         ];
+    }
+
+    /** the email of the Google / Facebook account linked to this login (Sign-in methods), if any */
+    private function socialEmail($user, string $type): ?string
+    {
+        static $t = false;
+        if ($t === false) {
+            $t = collect(['m_user_social', 'm_user_socials', 'm_social_login', 'user_social_accounts', 'social_accounts'])
+                ->first(fn ($n) => Schema::hasTable($n) && Schema::hasColumn($n, 'email'));
+        }
+        if (!$t) return null;
+        $idCol = collect(['user_id', 'login_id', 'account_id'])->first(fn ($c) => Schema::hasColumn($t, $c));
+        if (!$idCol) return null;
+        $typeCol = collect(['user_type', 'type', 'login_type'])->first(fn ($c) => Schema::hasColumn($t, $c));
+        $q = DB::table($t)->where($idCol, $user->id)->whereNotNull('email')->where('email', '<>', '');
+        if ($typeCol) $q->whereIn($typeCol, [$type, class_basename($user), get_class($user)]);
+        return $q->orderByDesc('id')->value('email');
     }
 
     /** m_menu_data ids → module names (lower case) */

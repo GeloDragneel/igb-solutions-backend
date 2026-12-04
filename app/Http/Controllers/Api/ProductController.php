@@ -267,8 +267,13 @@ class ProductController extends SalesController
         // per Item Class: no duplicate serials / variants · components must be your own products (not this one)
         if ($err = $this->pcCheck($d, $addedBy, $id)) return response()->json(['message' => $err], 422);
 
-        (new Items)->getConnection()->transaction(function () use ($item, $d, $units, $addedBy) {
-            $item->forceFill([
+        // only the m_items columns this database has (a column whose migration didn't run yet would crash the SAVE)
+        $conn = (new Items)->getConnectionName();
+        $itemCols = array_flip(Schema::connection($conn)->getColumnListing('m_items'));
+        $hasTable = fn ($t) => Schema::connection($conn)->hasTable($t);
+
+        (new Items)->getConnection()->transaction(function () use ($item, $d, $units, $addedBy, $itemCols, $hasTable) {
+            $item->forceFill(array_intersect_key([
                 'item_code'                => $d['item_code'],
                 'description'              => $d['description'],
                 'upc_sku'                  => $d['upc_sku'] ?? null,
@@ -300,7 +305,7 @@ class ProductController extends SalesController
                 'last_unit_cost'           => $units->first()['cost'] ?? ($item->last_unit_cost ?? 0),
                 'is_active'                => 1,
                 'added_by'                 => $addedBy,
-            ])->save();
+            ], $itemCols))->save();
 
             // units: update / add, and remove the ones deleted in the popup
             $keep = [];
@@ -330,18 +335,18 @@ class ProductController extends SalesController
             ProductUnit::where('product_id', $item->id)->whereNotIn('id', $keep ?: [0])->delete();
 
             // per Item Class (only the list the popup sent is changed)
-            if (array_key_exists('variants', $d)) {
+            if (array_key_exists('variants', $d) && $hasTable('m_item_variants')) {
                 $this->pcSync('m_item_variants', $item->id, $addedBy, $d['variants'] ?? [], fn ($r, $i) => [
                     'size' => $r['size'] ?? null, 'color' => $r['color'] ?? null, 'sku' => $r['sku'] ?? null,
                     'price' => $r['price'] ?? null, 'is_active' => !empty($r['is_active']) ? 1 : 0, 'sort_order' => $i,
                 ]);
             }
-            if (array_key_exists('serials', $d)) {
+            if (array_key_exists('serials', $d) && $hasTable('m_item_serials')) {
                 $this->pcSync('m_item_serials', $item->id, $addedBy, $d['serials'] ?? [], fn ($r) => [
                     'serial_no' => trim($r['serial_no']), 'status' => $r['status'] ?? 'In stock', 'remarks' => $r['remarks'] ?? null,
                 ]);
             }
-            if (array_key_exists('components', $d)) {
+            if (array_key_exists('components', $d) && $hasTable('m_item_components')) {
                 $this->pcSync('m_item_components', $item->id, $addedBy, $d['components'] ?? [], fn ($r, $i) => [
                     'component_item_id' => (int) $r['component_item_id'], 'quantity' => $r['quantity'], 'sort_order' => $i,
                 ]);
@@ -350,7 +355,7 @@ class ProductController extends SalesController
 
         // images: thumbnail + slides (m_item_images). Only when the popup sent image_order (other pages keep the old single image)
         $imageError = null;
-        if (array_key_exists('image_order', $d)) {
+        if (array_key_exists('image_order', $d) && Schema::connection($conn)->hasTable('m_item_images')) {
             $imageError = $this->saveImages($request, $item->id, $addedBy, $d['image_order'] ?? [], $d['image_thumb'] ?? null);
         } elseif ($request->hasFile('image')) {
             // old single image (Product_Image/{UserID}_{ID})

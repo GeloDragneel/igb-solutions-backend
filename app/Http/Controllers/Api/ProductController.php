@@ -272,7 +272,10 @@ class ProductController extends SalesController
         $itemCols = array_flip(Schema::connection($conn)->getColumnListing('m_items'));
         $hasTable = fn ($t) => Schema::connection($conn)->hasTable($t);
 
-        (new Items)->getConnection()->transaction(function () use ($item, $d, $units, $addedBy, $itemCols, $hasTable) {
+        // the product's own accounts ("Sales - NAME" …) follow a name change (see coaFollowName)
+        $oldName = $item->exists ? (string) $item->description : null;
+
+        (new Items)->getConnection()->transaction(function () use ($item, $d, $units, $addedBy, $itemCols, $hasTable, $oldName) {
             $item->forceFill(array_intersect_key([
                 'item_code'                => $d['item_code'],
                 'description'              => $d['description'],
@@ -306,6 +309,11 @@ class ProductController extends SalesController
                 'is_active'                => 1,
                 'added_by'                 => $addedBy,
             ], $itemCols))->save();
+
+            // name changed → rename this product's own accounts in the Charts of Account
+            if ($oldName !== null && trim($oldName) !== trim((string) $d['description'])) {
+                $this->coaFollowName($addedBy, $item, $oldName, (string) $d['description']);
+            }
 
             // units: update / add, and remove the ones deleted in the popup
             $keep = [];
@@ -567,7 +575,12 @@ class ProductController extends SalesController
 
         $imgPaths = $this->imgs()->where('item_id', $id)->where('added_by', $addedBy)->pluck('path')->all();
 
-        (new Items)->getConnection()->transaction(function () use ($item) {
+        // this product's own accounts ("Sales - NAME" …) – removed with it when nothing else uses them
+        $ownAccts = $this->coaOwnAccounts($addedBy, $item, (string) $item->description);
+        $keptAccts = [];
+
+        (new Items)->getConnection()->transaction(function () use ($item, $addedBy, $ownAccts, &$keptAccts) {
+            $keptAccts = $this->coaRemove($addedBy, (int) $item->id, $ownAccts);
             ProductUnit::where('product_id', $item->id)->delete();
             foreach (['m_item_variants', 'm_item_serials', 'm_item_components'] as $t) {
                 if (Schema::connection((new Items)->getConnectionName())->hasTable($t)) $this->pcTable($t)->where('item_id', $item->id)->delete();
@@ -582,7 +595,88 @@ class ProductController extends SalesController
             report($e);
         }
 
-        return response()->json(['message' => 'Product successfully deleted']);
+        return response()->json([
+            'message' => 'Product successfully deleted' . ($keptAccts
+                ? ' · kept in Charts of Account (still used): ' . implode(', ', $keptAccts)
+                : ($ownAccts ? ' · its accounts were removed from the Charts of Account' : '')),
+        ]);
+    }
+
+    /* ---------- the product's own accounts in the Charts of Account ----------
+       A new product gets "Sales - NAME" (4xxxx), "Inventory - NAME" (1xxxx) and "Cost of Sales - NAME" (5xxxx).
+       They are the product's own when the name matches the product. Input / Output VAT are shared → never touched. */
+    private const OWN_ACCTS = [
+        'gl_sales_account'         => 'Sales',
+        'gl_inventory_account'     => 'Inventory',
+        'gl_cost_of_sales_account' => 'Cost of Sales',
+    ];
+
+    private function coaNorm(string $s): string
+    {
+        return mb_strtolower(trim(preg_replace('/\s+/', ' ', preg_replace('/\s*[-\x{2013}\x{2014}]\s*/u', ' - ', $s))));
+    }
+
+    /** [code => prefix] of this product's own accounts (code on the product + name "Prefix - NAME") */
+    private function coaOwnAccounts(int $addedBy, Items $item, string $name): array
+    {
+        if (!Schema::hasTable('m_charts_of_account')) return [];
+        $out = [];
+        foreach (self::OWN_ACCTS as $col => $prefix) {
+            $code = trim((string) ($item->{$col} ?? ''));
+            if ($code === '') continue;
+            $acct = DB::table('m_charts_of_account')->where('added_by', $addedBy)->where('account_code', $code)->value('account_name');
+            if ($acct !== null && $this->coaNorm($acct) === $this->coaNorm("{$prefix} - {$name}")) $out[$code] = $prefix;
+        }
+        return $out;
+    }
+
+    /** another product also uses this account → it isn't this product's alone */
+    private function coaSharedWith(int $addedBy, int $itemId, string $code): bool
+    {
+        return Items::where('added_by', $addedBy)->where('id', '<>', $itemId)
+            ->where(function ($q) use ($code) {
+                foreach (array_keys(self::OWN_ACCTS) as $col) $q->orWhere($col, $code);
+            })->exists();
+    }
+
+    /** product renamed → "Sales - OLD" becomes "Sales - NEW" (only accounts no other product uses) */
+    private function coaFollowName(int $addedBy, Items $item, string $oldName, string $newName): void
+    {
+        foreach ($this->coaOwnAccounts($addedBy, $item, $oldName) as $code => $prefix) {
+            if ($this->coaSharedWith($addedBy, (int) $item->id, (string) $code)) continue;
+            $name = mb_substr("{$prefix} - " . trim($newName), 0, 150);
+            DB::table('m_charts_of_account')->where('added_by', $addedBy)->where('account_code', $code)
+                ->update(array_filter(['account_name' => $name, 'updated_at' => Schema::hasColumn('m_charts_of_account', 'updated_at') ? now() : null]));
+        }
+    }
+
+    /** an account with entries (invoices, bills, journals, POs …) or sub-accounts stays */
+    private function coaInUse(int $addedBy, string $code): bool
+    {
+        if (DB::table('m_charts_of_account')->where('added_by', $addedBy)->where('root_name', $code)->exists()) return true;
+        foreach ([
+            't_sales_invoice_master', 't_sales_invoice_detail', 't_purchase_expense_master', 't_purchase_expense_detail',
+            't_porder_master', 't_porder_detail', 't_sales_order_master', 't_sales_order_detail',
+            't_general_journal', 't_general_journal_detail', 't_journal_detail',
+        ] as $t) {
+            if (!Schema::hasTable($t) || !Schema::hasColumn($t, 'account_code')) continue;
+            $q = DB::table($t)->where('account_code', $code);
+            if (Schema::hasColumn($t, 'added_by')) $q->where('added_by', $addedBy);
+            if ($q->exists()) return true;
+        }
+        return false;
+    }
+
+    /** product deleted → remove its own accounts that nothing else uses; returns the codes that were kept */
+    private function coaRemove(int $addedBy, int $itemId, array $own): array
+    {
+        $kept = [];
+        foreach ($own as $code => $prefix) {
+            $code = (string) $code;
+            if ($this->coaSharedWith($addedBy, $itemId, $code) || $this->coaInUse($addedBy, $code)) { $kept[] = $code; continue; }
+            DB::table('m_charts_of_account')->where('added_by', $addedBy)->where('account_code', $code)->delete();
+        }
+        return $kept;
     }
 
     /* GET /api/products/{id}/image */

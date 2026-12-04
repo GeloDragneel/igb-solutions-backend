@@ -255,6 +255,8 @@ abstract class ApInvoiceController extends SalesController
 
     /* =====================================================================
        GET /api/{module}?from=2026-01&to=2026-09&trans_type=posted|billing|invalid
+         + page=1&per_page=10&q=text&sort=total&dir=desc → { data, total, page, per_page, last_page }
+           (no page → every row, as before)
        ===================================================================== */
     public function apIndex(Request $request)
     {
@@ -262,17 +264,74 @@ abstract class ApInvoiceController extends SalesController
             'from'       => ['required', 'date_format:Y-m'],
             'to'         => ['required', 'date_format:Y-m'],
             'trans_type' => ['nullable', 'in:posted,billing,invalid'],
+            'page'       => ['nullable', 'integer', 'min:1'],
+            'per_page'   => ['nullable', 'integer', 'min:1', 'max:50000'],
+            'q'          => ['nullable', 'string', 'max:100'],
+            'sort'       => ['nullable', 'string', 'max:30'],
+            'dir'        => ['nullable', 'in:asc,desc'],
         ]);
+        $paged   = $request->filled('page');
+        $perPage = (int) ($d['per_page'] ?? 10);
         $addedBy = $this->addedByFor($request);
-        if (!$addedBy) return response()->json([]);
- 
-        $q = $this->apBase($addedBy)->whereBetween('declared_month', [$d['from'], $d['to']]);
+        if (!$addedBy) return response()->json($paged ? ['data' => [], 'total' => 0, 'page' => 1, 'per_page' => $perPage, 'last_page' => 1] : []);
+
+        $m = self::M;
+        $q = DB::table($m)
+            ->where("{$m}.added_by", $addedBy)
+            ->whereRaw("LOWER({$m}.trans_type) = ?", [strtolower($this->apType)])
+            ->whereBetween("{$m}.declared_month", [$d['from'], $d['to']]);
         $type = $d['trans_type'] ?? null;
-        if ($type === 'posted') $q->where(fn ($w) => $w->where('record_status', 'posted')->orWhereNull('record_status'));
-        elseif ($type) $q->where('record_status', $type);
- 
-        $cols = ['id', 'invoice_no', 'document_no', 'transaction_date', 'declared_month', 'grand_total', 'vendor_id', 'invoice_status_id', 'audit_status_id', 'account_code'];
-        $list = $q->orderByDesc('id')->get($cols);
+        if ($type === 'posted') $q->where(fn ($w) => $w->where("{$m}.record_status", 'posted')->orWhereNull("{$m}.record_status"));
+        elseif ($type) $q->where("{$m}.record_status", $type);
+
+        $total = 0;
+        $page  = 1;
+        if ($paged) {
+            // search: vendor, invoice no, document no, account, status, audit status, invalid reason
+            if (($text = trim((string) ($d['q'] ?? ''))) !== '') {
+                $like = '%' . str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $text) . '%';
+                $ist = (new InvoiceStatus)->getTable();
+                $ast = (new AuditStatus)->getTable();
+                $q->where(function ($w) use ($like, $m, $ist, $ast) {
+                    $w->where("{$m}.invoice_no", 'like', $like)
+                      ->orWhere("{$m}.document_no", 'like', $like)
+                      ->orWhere("{$m}.account_code", 'like', $like)
+                      ->orWhereExists(fn ($x) => $x->select(DB::raw(1))->from('m_vendor_customer as VS')
+                          ->whereColumn('VS.id', "{$m}.vendor_id")->where('VS.name', 'like', $like))
+                      ->orWhereExists(fn ($x) => $x->select(DB::raw(1))->from("{$ist} as ISS")
+                          ->whereColumn('ISS.id', "{$m}.invoice_status_id")->where('ISS.name', 'like', $like))
+                      ->orWhereExists(fn ($x) => $x->select(DB::raw(1))->from("{$ast} as ASS")
+                          ->whereColumn('ASS.id', "{$m}.audit_status_id")->where('ASS.name', 'like', $like))
+                      ->orWhereExists(fn ($x) => $x->select(DB::raw(1))->from('t_invalid_reason as IR')
+                          ->whereColumn('IR.reference_no', "{$m}.invoice_no")->where('IR.reason', 'like', $like));
+                });
+            }
+            $total = (clone $q)->count();
+            $page  = min((int) $d['page'], max(1, (int) ceil($total / $perPage)));
+
+            // column header click → sort on the server
+            $dir = $d['dir'] ?? 'asc';
+            switch ($d['sort'] ?? '') {
+                case 'customer_name':
+                    $q->leftJoin('m_vendor_customer as VC', 'VC.id', '=', "{$m}.vendor_id")->orderBy('VC.name', $dir); break;
+                case 'status':
+                    $q->leftJoin((new InvoiceStatus)->getTable() . ' as IS2', 'IS2.id', '=', "{$m}.invoice_status_id")->orderBy('IS2.name', $dir); break;
+                case 'audit_status':
+                    $q->leftJoin((new AuditStatus)->getTable() . ' as AS2', 'AS2.id', '=', "{$m}.audit_status_id")->orderBy('AS2.name', $dir); break;
+                case 'invoice_no':       $q->orderBy("{$m}.invoice_no", $dir); break;
+                case 'document_no':      $q->orderBy("{$m}.document_no", $dir); break;
+                case 'transaction_date': $q->orderBy("{$m}.transaction_date", $dir); break;
+                case 'declared_month':   $q->orderBy("{$m}.declared_month", $dir); break;
+                case 'account':          $q->orderBy("{$m}.account_code", $dir); break;
+                case 'total':            $q->orderBy("{$m}.grand_total", $dir); break;
+            }
+            $q->orderByDesc("{$m}.id")->forPage($page, $perPage);
+        } else {
+            $q->orderByDesc("{$m}.id");
+        }
+
+        $cols = array_map(fn ($c) => "{$m}.{$c}", ['id', 'invoice_no', 'document_no', 'transaction_date', 'declared_month', 'grand_total', 'vendor_id', 'invoice_status_id', 'audit_status_id', 'account_code']);
+        $list = $q->get($cols);
 
         // Accounts column: "20101 - Accounts Payable"
         $acctNames = ChartsOfAccount::where('added_by', $addedBy)
@@ -289,7 +348,7 @@ abstract class ApInvoiceController extends SalesController
         $tickets  = RequestTicket::whereIn('reference_no', $list->pluck('invoice_no'))->where('is_status', 0)->pluck('ticket_no', 'reference_no');
         $scans    = MobileTransaction::where('added_by', $addedBy)->whereIn('reference_no', $list->pluck('invoice_no'))->pluck('trans_status', 'reference_no');
  
-        return response()->json($list->map(fn ($r) => [
+        $rows = $list->map(fn ($r) => [
             'id'               => $r->id,
             'customer_name'    => trim((string) ($vendors[$r->vendor_id] ?? '')) ?: '—',
             'invoice_no'       => $r->invoice_no,
@@ -303,7 +362,15 @@ abstract class ApInvoiceController extends SalesController
             'ticket_no'        => $tickets[$r->invoice_no] ?? null,
             'reason'           => $reasons[$r->invoice_no] ?? null,
             'scan_status'      => $scans[$r->invoice_no] ?? null,
-        ])->values());
+        ])->values();
+
+        if ($paged) {
+            return response()->json([
+                'data' => $rows, 'total' => $total, 'page' => $page, 'per_page' => $perPage,
+                'last_page' => max(1, (int) ceil($total / $perPage)),
+            ]);
+        }
+        return response()->json($rows);
     }
 
     /* GET /api/{module}/lookups */
@@ -996,22 +1063,62 @@ abstract class ApInvoiceController extends SalesController
 
     /* ================= SCANNED RECEIPTS ================= */
 
-    /* GET /api/{module}/scanned */
+    /* GET /api/{module}/scanned
+         + page=1&per_page=10&q=text&status=0|1&sort=filename&dir=asc → { data, total, page, per_page, last_page }
+           (no page → every row, as before) */
     public function apScanned(Request $request)
     {
+        $d = $request->validate([
+            'page'     => ['nullable', 'integer', 'min:1'],
+            'per_page' => ['nullable', 'integer', 'min:1', 'max:50000'],
+            'q'        => ['nullable', 'string', 'max:100'],
+            'status'   => ['nullable', 'in:0,1'],
+            'sort'     => ['nullable', 'string', 'max:30'],
+            'dir'      => ['nullable', 'in:asc,desc'],
+        ]);
+        $paged   = $request->filled('page');
+        $perPage = (int) ($d['per_page'] ?? 10);
         $addedBy = $this->addedByFor($request);
-        if (!$addedBy) return response()->json([]);
+        if (!$addedBy) return response()->json($paged ? ['data' => [], 'total' => 0, 'page' => 1, 'per_page' => $perPage, 'last_page' => 1] : []);
 
-        $rows = MobileTransaction::where('added_by', $addedBy)
+        $q = MobileTransaction::where('added_by', $addedBy)
             ->whereRaw('LOWER(trans_type) = ?', [$this->apScanType])
-            ->whereNotIn('trans_status', [2, 3, 4, 5])
-            ->orderByDesc('id')
-            ->get(['id', 'filename', 'reference_no', 'trans_status', 'created_at', 'updated_at']);
+            ->whereNotIn('trans_status', [2, 3, 4, 5]);
 
-        return response()->json($rows->map(fn ($r) => [
+        $total = 0;
+        $page  = 1;
+        if ($paged) {
+            if (($d['status'] ?? '') !== '') $q->where('trans_status', (int) $d['status']);
+            if (($text = trim((string) ($d['q'] ?? ''))) !== '') {
+                $like = '%' . str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $text) . '%';
+                $st = collect([0 => 'pending', 1 => 'confirmed'])->filter(fn ($l) => str_contains($l, mb_strtolower($text)))->keys()->all();
+                $q->where(function ($w) use ($like, $st) {
+                    $w->where('filename', 'like', $like)->orWhere('reference_no', 'like', $like);
+                    if ($st) $w->orWhereIn('trans_status', $st);
+                });
+            }
+            $total = (clone $q)->count();
+            $page  = min((int) $d['page'], max(1, (int) ceil($total / $perPage)));
+            $col = ['filename' => 'filename', 'reference_no' => 'reference_no', 'trans_status' => 'trans_status',
+                    'date_added' => 'created_at', 'date_updated' => 'updated_at'][$d['sort'] ?? ''] ?? null;
+            if ($col) $q->orderBy($col, $d['dir'] ?? 'asc');
+            $q->orderByDesc('id')->forPage($page, $perPage);
+        } else {
+            $q->orderByDesc('id');
+        }
+
+        $rows = $q->get(['id', 'filename', 'reference_no', 'trans_status', 'created_at', 'updated_at'])->map(fn ($r) => [
             'id' => $r->id, 'filename' => $r->filename, 'reference_no' => $r->reference_no, 'trans_status' => $r->trans_status,
             'date_added' => $r->created_at?->format('Y-m-d H:i:s'), 'date_updated' => $r->updated_at?->format('Y-m-d H:i:s'),
-        ]));
+        ])->values();
+
+        if ($paged) {
+            return response()->json([
+                'data' => $rows, 'total' => $total, 'page' => $page, 'per_page' => $perPage,
+                'last_page' => max(1, (int) ceil($total / $perPage)),
+            ]);
+        }
+        return response()->json($rows);
     }
 
     /* GET /api/{module}/scanned/{id}/file */

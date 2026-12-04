@@ -229,27 +229,75 @@ class PurchaseOrderController extends PurchaseController
         ]);
     }
 
-    /* GET /api/purchase-orders?from=2026-01&to=2026-09   (old qry2_purchase_master.php) */
+    /* GET /api/purchase-orders?from=2026-01&to=2026-09   (old qry2_purchase_master.php)
+         + page=1&per_page=10&q=text&sort=total&dir=desc → { data, total, page, per_page, last_page }
+           (no page → every row, as before) */
     public function poIndex(Request $request)
     {
-        $d = $request->validate(['from' => ['required', 'date_format:Y-m'], 'to' => ['required', 'date_format:Y-m']]);
+        $d = $request->validate([
+            'from'     => ['required', 'date_format:Y-m'],
+            'to'       => ['required', 'date_format:Y-m'],
+            'page'     => ['nullable', 'integer', 'min:1'],
+            'per_page' => ['nullable', 'integer', 'min:1', 'max:50000'],
+            'q'        => ['nullable', 'string', 'max:100'],
+            'sort'     => ['nullable', 'string', 'max:30'],
+            'dir'      => ['nullable', 'in:asc,desc'],
+        ]);
+        $paged   = $request->filled('page');
+        $perPage = (int) ($d['per_page'] ?? 10);
         $addedBy = $this->addedByFor($request);
-        if (!$addedBy) return response()->json([]);
+        if (!$addedBy) return response()->json($paged ? ['data' => [], 'total' => 0, 'page' => 1, 'per_page' => $perPage, 'last_page' => 1] : []);
 
         $start = Carbon::createFromFormat('Y-m-d', $d['from'] . '-01')->startOfMonth()->toDateString();
         $end   = Carbon::createFromFormat('Y-m-d', $d['to'] . '-01')->endOfMonth()->toDateString();
 
-        $list = DB::table(self::PM)
-            ->where('added_by', $addedBy)
-            ->whereBetween('po_date', [$start, $end])
-            ->orderByDesc('id')
-            ->get(['id', 'po_number', 'document_no', 'po_date', 'total', 'grand_total', 'vendor_id', 'po_status_id']);
+        $m = self::PM;
+        $q = DB::table($m)
+            ->where("{$m}.added_by", $addedBy)
+            ->whereBetween("{$m}.po_date", [$start, $end]);
+
+        $total = 0;
+        $page  = 1;
+        if ($paged) {
+            // search: vendor, PO no, document no, status
+            if (($text = trim((string) ($d['q'] ?? ''))) !== '') {
+                $like = '%' . str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $text) . '%';
+                $q->where(function ($w) use ($like, $m) {
+                    $w->where("{$m}.po_number", 'like', $like)
+                      ->orWhere("{$m}.document_no", 'like', $like)
+                      ->orWhereExists(fn ($x) => $x->select(DB::raw(1))->from('m_vendor_customer as VS')
+                          ->whereColumn('VS.id', "{$m}.vendor_id")->where('VS.name', 'like', $like))
+                      ->orWhereExists(fn ($x) => $x->select(DB::raw(1))->from('m_pos_status as PS')
+                          ->whereColumn('PS.id', "{$m}.po_status_id")->where('PS.name', 'like', $like));
+                });
+            }
+            $total = (clone $q)->count();
+            $page  = min((int) $d['page'], max(1, (int) ceil($total / $perPage)));
+
+            // column header click → sort on the server
+            $dir = $d['dir'] ?? 'asc';
+            switch ($d['sort'] ?? '') {
+                case 'customer_name':
+                    $q->leftJoin('m_vendor_customer as VC', 'VC.id', '=', "{$m}.vendor_id")->orderBy('VC.name', $dir); break;
+                case 'status':
+                    $q->leftJoin('m_pos_status as PS2', 'PS2.id', '=', "{$m}.po_status_id")->orderBy('PS2.name', $dir); break;
+                case 'invoice_no':       $q->orderBy("{$m}.po_number", $dir); break;
+                case 'document_no':      $q->orderBy("{$m}.document_no", $dir); break;
+                case 'transaction_date': $q->orderBy("{$m}.po_date", $dir); break;
+                case 'total':            $q->orderBy("{$m}.total", $dir); break;
+            }
+            $q->orderByDesc("{$m}.id")->forPage($page, $perPage);
+        } else {
+            $q->orderByDesc("{$m}.id");
+        }
+
+        $list = $q->get(array_map(fn ($c) => "{$m}.{$c}", ['id', 'po_number', 'document_no', 'po_date', 'total', 'grand_total', 'vendor_id', 'po_status_id']));
 
         $vendors  = VendorCustomer::whereIn('id', $list->pluck('vendor_id')->filter()->unique())->pluck('name', 'id');
         $statuses = DB::table('m_pos_status')->pluck('name', 'id');
         $tickets  = RequestTicket::whereIn('reference_no', $list->pluck('po_number'))->where('is_status', 0)->pluck('ticket_no', 'reference_no');
 
-        return response()->json($list->map(fn ($r) => [
+        $rows = $list->map(fn ($r) => [
             'id'               => $r->id,
             'customer_name'    => trim((string) ($vendors[$r->vendor_id] ?? '')) ?: '—',
             'invoice_no'       => $r->po_number,
@@ -258,7 +306,15 @@ class PurchaseOrderController extends PurchaseController
             'total'            => (float) $r->total,
             'status'           => $statuses[$r->po_status_id] ?? '',
             'ticket_no'        => $tickets[$r->po_number] ?? null,
-        ])->values());
+        ])->values();
+
+        if ($paged) {
+            return response()->json([
+                'data' => $rows, 'total' => $total, 'page' => $page, 'per_page' => $perPage,
+                'last_page' => max(1, (int) ceil($total / $perPage)),
+            ]);
+        }
+        return response()->json($rows);
     }
 
     /* GET /api/purchase-orders/{poNumber} */

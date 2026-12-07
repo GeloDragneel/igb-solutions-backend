@@ -920,7 +920,7 @@ class ReportController extends SalesController
         };
 
         $items = Items::whereIn('added_by', $ids)
-            ->get(['id', 'item_code', 'input_vat_account', 'output_vat_account', 'gl_cost_of_sales_account'])
+            ->get(['id', 'item_code', 'input_vat_account', 'output_vat_account', 'gl_cost_of_sales_account', 'gl_inventory_account', 'item_class_id'])
             ->keyBy('id');
 
         /* ---------- helpers ---------- */
@@ -985,6 +985,8 @@ class ReportController extends SalesController
                 ->get(['id', 'added_by', 'account_code', 'transaction_date', 'customer_id', 'invoice_no', 'document_no',
                        'input_vat', 'item_id', 'net_of_vat', 'vat_exempt', 'non_vat', 'zero_rated', 'ex_rate',
                        'total_cost', 'declared_month', 'created_at']);
+            $lineCost = $invLines->contains(fn ($l) => $this->cosAccounts($items[$l->item_id] ?? null))
+                ? InventoryCosting::costs($ids, $this->caidOfIds($ids)) : [];
 
             foreach ($invLines as $l) {
                 $item = $items[$l->item_id] ?? null;
@@ -998,7 +1000,13 @@ class ReportController extends SalesController
                 $revenue = (float) $l->net_of_vat + (float) $l->vat_exempt + (float) $l->non_vat + (float) $l->zero_rated * (float) ($l->ex_rate ?: 1);
                 $add($b, $l->account_code, $acct($l->added_by, $l->account_code), 0, $revenue);
 
-                if ((float) $l->total_cost > 0) {
+                // Cost of Sales (Stock / Master Stock / Serialized / Assembly): Dr Cost of Sales · Cr Inventory, cost by the Inventory Method
+                $cos = $this->cosAccounts($item);
+                $cost = $cos ? (float) ($lineCost[(int) $l->id] ?? 0) : 0.0;
+                if ($cost != 0) {
+                    $add($b, $cos[0], $acct($l->added_by, $cos[0]) ?: 'Cost of Sales', $cost, 0);
+                    $add($b, $cos[1], $acct($l->added_by, $cos[1]) ?: 'Inventory', 0, $cost);
+                } elseif ((float) $l->total_cost > 0) {
                     [$code, $name] = $itemAcct($item, 'gl_cost_of_sales_account', $l->added_by, 'Cost of Sales');
                     $add($b, $code, $name, 0, (float) $l->total_cost, 'COG');
                 }
@@ -1276,7 +1284,7 @@ class ReportController extends SalesController
         };
         $pos = fn (string $col) => "SUM(CASE WHEN `{$col}` > 0 THEN `{$col}` ELSE 0 END)";
         $items = Items::whereIn('added_by', $ids)
-            ->get(['id', 'input_vat_account', 'output_vat_account', 'gl_cost_of_sales_account'])->keyBy('id');
+            ->get(['id', 'input_vat_account', 'output_vat_account', 'gl_cost_of_sales_account', 'gl_inventory_account', 'item_class_id'])->keyBy('id');
         $itemCode = fn ($itemId, string $field) => ($items[$itemId]->{$field} ?? null) ?: 0;
 
         /* ---------- Sales invoices ---------- */
@@ -1300,7 +1308,22 @@ class ReportController extends SalesController
                      ->toBase()->get() as $r) {
             $add($itemCode($r->item_id, 'output_vat_account'), 0, $r->vat);           // Output VAT
             $add($r->account_code, 0, $r->rev);                                       // revenue
-            $add($itemCode($r->item_id, 'gl_cost_of_sales_account'), 0, $r->cost);   // COG (same as ledgerEntries)
+        }
+        // Cost of Sales of stock items (same as ledgerEntries): Dr Cost of Sales · Cr Inventory
+        $stockIds = $items->filter(fn ($it) => $this->cosAccounts($it))->keys()->all();
+        if ($stockIds) {
+            $lineCost = InventoryCosting::costs($ids, $this->caidOfIds($ids));
+            foreach (SalesInvoiceDetail::whereIn('added_by', $ids)
+                         ->where('invoice_status_id', '<>', 5)->where('trans_type', 'posted')
+                         ->whereIn('invoice_no', $invM()->select('invoice_no')->toBase())
+                         ->whereIn('item_id', $stockIds)
+                         ->toBase()->get(['id', 'item_id']) as $l) {
+                $cost = (float) ($lineCost[(int) $l->id] ?? 0);
+                if ($cost == 0) continue;
+                [$cosCode, $invCode] = $this->cosAccounts($items[$l->item_id]);
+                $add($cosCode, $cost, 0);
+                $add($invCode, 0, $cost);
+            }
         }
 
         /* ---------- Collections (RV) ---------- */
@@ -1358,6 +1381,23 @@ class ReportController extends SalesController
 
         return $tot;
     }
+    /** [cost of sales account, inventory account] of a Stock / Master Stock / Serialized / Assembly item with both accounts, else null */
+    private function cosAccounts($item): ?array
+    {
+        if (!$item || !in_array((int) $item->item_class_id, InventoryCosting::STOCK_ITEM_CLASSES, true)) return null;
+        $cos = trim((string) ($item->gl_cost_of_sales_account ?? ''));
+        $inv = trim((string) ($item->gl_inventory_account ?? ''));
+        return ($cos !== '' && $cos !== '0' && $inv !== '' && $inv !== '0') ? [$cos, $inv] : null;
+    }
+
+    /** client account (Inventory Method setting) of these logins */
+    private function caidOfIds(array $ids): ?int
+    {
+        static $memo = [];
+        $k = implode(',', $ids);
+        return $memo[$k] ??= (($c = UserClient::whereIn('id', $ids)->value('caid')) ? (int) $c : null);
+    }
+
     private function accountCodesParam($value): array
     {
         $codes = array_map('trim', explode(',', (string) $value));

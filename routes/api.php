@@ -276,6 +276,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/purchase-orders/{id}/ticket', [PurchaseOrderController::class, 'poTicket'])->whereNumber('id');
     Route::post('/purchase-orders/{id}/force-close', [PurchaseOrderController::class, 'poForceClose'])->whereNumber('id');
     Route::get('/purchase-orders/{poNumber}/logs', [PurchaseOrderController::class, 'poLogs']);
+    Route::put('/purchase-orders/{id}', [PurchaseOrderController::class, 'poUpdate']);
     
     Route::get('/importation', [ImportationController::class, 'trIndex']);
     Route::post('/importation', [ImportationController::class, 'trStore']);

@@ -3466,9 +3466,10 @@ class ReportController extends SalesController
         $d = $request->validate([
             'type'   => ['required', 'in:SALES,COGS,EXP'],
             'refs'   => ['required', 'string'],
+            'code'   => ['nullable', 'string', 'max:20'],     // the row's account → amount of that account only (not the whole document)
             'branch' => ['nullable', 'string', 'max:20'],
         ]);
-        [$ids] = $this->itsScope($request, $d['branch'] ?? 'all');
+        [$ids, $account] = $this->itsScope($request, $d['branch'] ?? 'all');
         $refs = array_values(array_filter(array_map('trim', explode(',', $d['refs']))));
         if (!$ids || !$refs) return response()->json([]);
 
@@ -3499,6 +3500,51 @@ class ReportController extends SalesController
             ->selectRaw("NULL AS sales_id, NULL AS pid, jv_no AS ref, jv_no AS doc, MIN(transaction_date) AS date, MIN(declared_month) AS dm,
                 SUM(COALESCE(debit,0)) AS total, 'General Journal' AS module, MAX(remarks) AS gj_remarks")
             ->get());
+
+        // amount of the row's account per document (same figures as the summary), instead of the document's grand total
+        $code = trim((string) ($d['code'] ?? ''));
+        if ($code !== '') {
+            $amt  = fn ($p) => "(COALESCE({$p}.net_of_vat,0)+COALESCE({$p}.vat_exempt,0)+COALESCE({$p}.non_vat,0)+COALESCE({$p}.zero_rated,0))";
+            $byRef = [];   // module|ref => amount
+            $put = function ($list, string $module) use (&$byRef) {
+                foreach ($list as $x) $byRef[$module . '|' . $x->ref] = ($byRef[$module . '|' . $x->ref] ?? 0) + (float) $x->t;
+            };
+            if ($d['type'] === 'SALES') {
+                $put(DB::table('t_sales_invoice_detail as x')->whereIn('x.invoice_no', $refs)->whereIn('x.added_by', $ids)
+                    ->where('x.invoice_status_id', '<>', 5)->where('x.trans_type', 'posted')->where('x.account_code', $code)
+                    ->groupBy('x.invoice_no')->selectRaw('x.invoice_no AS ref, SUM(' . $amt('x') . ' * COALESCE(NULLIF(x.ex_rate,0),1)) AS t')->get(), 'Sales / Invoice');
+            } else {
+                $ap = DB::table('t_purchase_expense_detail as x')->whereIn('x.invoice_no', $refs)->whereIn('x.added_by', $ids)
+                    ->where('x.record_status', 'posted')->where('x.account_code', $code)
+                    ->groupBy('x.invoice_no')->selectRaw('x.invoice_no AS ref, SUM(' . $amt('x') . ') AS t')->get();
+                $put($ap, 'Expenses');
+                $put($ap, 'Vendor Invoice');
+                if ($d['type'] === 'COGS') {
+                    $put(DB::table('t_grn_detail as x')->whereIn('x.grn_no', $refs)->where('x.account_code', $code)
+                        ->groupBy('x.grn_no')->selectRaw('x.grn_no AS ref, SUM(' . $amt('x') . ') AS t')->get(), 'Receive Inventory');
+                    // cost of the stock items sold on this cost of sales account (Inventory Method)
+                    $costs = InventoryCosting::costs($ids, $account->id ?? null);
+                    foreach (DB::table('t_sales_invoice_detail as x')->join('m_items as I', 'I.id', '=', 'x.item_id')
+                                 ->whereIn('x.invoice_no', $refs)->whereIn('x.added_by', $ids)
+                                 ->where('x.invoice_status_id', '<>', 5)->where('x.trans_type', 'posted')
+                                 ->whereIn('I.item_class_id', InventoryCosting::STOCK_ITEM_CLASSES)
+                                 ->where('I.gl_cost_of_sales_account', $code)
+                                 ->get(['x.id', 'x.invoice_no']) as $l) {
+                        $k = 'Sales / Invoice (cost of sales)|' . $l->invoice_no;
+                        $byRef[$k] = ($byRef[$k] ?? 0) + (float) ($costs[(int) $l->id] ?? 0);
+                    }
+                }
+            }
+            // General Journal: credit − debit for income, debit − credit for cost / expense
+            $sign = $d['type'] === 'SALES' ? 'COALESCE(credit,0) - COALESCE(debit,0)' : 'COALESCE(debit,0) - COALESCE(credit,0)';
+            $put(DB::table(self::GJ_TABLE)->whereIn('jv_no', $refs)->whereIn('added_by', $ids)->where('account_code', $code)
+                ->groupBy('jv_no')->selectRaw("jv_no AS ref, SUM({$sign}) AS t")->get(), 'General Journal');
+
+            $rows = $rows->map(function ($r) use ($byRef) {
+                $r->total = $byRef[$r->module . '|' . $r->ref] ?? 0;
+                return $r;
+            })->filter(fn ($r) => abs((float) $r->total) >= 0.005)->values();
+        }
 
         $names = VendorCustomer::whereIn('id', $rows->pluck('pid')->filter()->unique())->pluck('name', 'id');
 

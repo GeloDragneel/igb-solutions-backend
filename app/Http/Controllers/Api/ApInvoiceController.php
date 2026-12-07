@@ -206,6 +206,47 @@ abstract class ApInvoiceController extends SalesController
         return $rows;
     }
 
+    /* ---------- stock from a Purchases bill (real life: a direct buy – grocery, hardware, walk-in supplier) ----------
+       PO → Receive Inventory → bill : stock comes in on Receive Inventory; the bill line is on AP (2xxxx) → no stock change
+       direct buy (no PO / no receiving) : the bill line is on the item's Inventory account → the bill itself brings the stock in
+       Rule per line: Stock Item (m_item_class "Stock") + Purchases + line account NOT a 2xxxx payable → qty in.
+       qty in base units (1 BOX of 12 = 12), last unit cost = line amount net of VAT ÷ base qty.
+       $sign +1 = stock in (save / post) · −1 = take it back (before an edit) */
+    protected function apStockMove(string $invoiceNo, int $sign, bool $setCost = false): void
+    {
+        if (strcasecmp($this->apType, 'Purchases') !== 0) return;                // Expenses never touch stock
+        if (!in_array('inventory_qty', $this->apCols('m_items'), true)) return;
+
+        static $stockClasses = null;
+        $stockClasses ??= (DB::table('m_item_class')->get(['id', 'name'])
+            ->filter(fn ($c) => preg_match('/stock/i', (string) $c->name) && !preg_match('/non[\s-]*stock/i', (string) $c->name))
+            ->pluck('id')->map(fn ($x) => (int) $x)->values()->all()) ?: [1];
+
+        $lines = DB::table(self::D . ' as L')
+            ->join('m_items as I', 'I.id', '=', 'L.item_id')
+            ->where('L.invoice_no', $invoiceNo)
+            ->whereIn('I.item_class_id', $stockClasses)
+            ->get(['L.item_id', 'L.unit_type_id', 'L.quantity', 'L.account_code',
+                   DB::raw('(COALESCE(L.net_of_vat,0)+COALESCE(L.vat_exempt,0)+COALESCE(L.non_vat,0)+COALESCE(L.zero_rated,0)) AS net')]);
+
+        foreach ($lines as $l) {
+            if (str_starts_with((string) $l->account_code, '2')) continue;        // paying goods already received (AP) → no stock
+            // base qty: the unit's value on the product (BOX = 12) · none → 1
+            $factor = 1.0;
+            if ($l->unit_type_id) {
+                $v = (float) \App\Models\ProductUnit::where('product_id', $l->item_id)->where('unit_type_id', $l->unit_type_id)->value('description');
+                if ($v > 0) $factor = $v;
+            }
+            $base = round((float) $l->quantity * $factor, 4);
+            if ($base == 0.0) continue;
+            $upd = ['inventory_qty' => DB::raw('COALESCE(inventory_qty, 0) + ' . ($sign * $base))];
+            if ($setCost && $sign > 0 && (float) $l->net > 0 && in_array('last_unit_cost', $this->apCols('m_items'), true)) {
+                $upd['last_unit_cost'] = round((float) $l->net / $base, 4);
+            }
+            DB::table('m_items')->where('id', $l->item_id)->update($upd);
+        }
+    }
+
     protected function apTextract(): TextractClient
     {
         $c = config('filesystems.disks.s3');
@@ -383,7 +424,11 @@ abstract class ApInvoiceController extends SalesController
             ->orderBy('name')
             ->get($this->apVendorCols());
 
-        $glCol  = $this->apFirstCol('m_items', ['gl_cost_of_sales_account', 'gl_cost_of_sales_acount', 'gl_inventory_account', 'gl_inventory_acount']);
+        // default line account of an item = its INVENTORY account (1xxxx); no inventory account → its cost of sales account
+        $invCol = $this->apFirstCol('m_items', ['gl_inventory_account', 'gl_inventory_acount']);
+        $cosCol = $this->apFirstCol('m_items', ['gl_cost_of_sales_account', 'gl_cost_of_sales_acount']);
+        if (strcasecmp($this->apType, 'Purchases') !== 0) $invCol = null;   // Expenses → cost of sales account (as before)
+        $glCol  = $invCol ?: $cosCol;
         $items = DB::table('m_items as I')
             ->leftJoin('m_tax_type as T', 'T.id', '=', 'I.tax_type_id')
             ->leftJoin('m_unit_type as U', 'U.id', '=', 'I.unit_type_id')
@@ -391,7 +436,8 @@ abstract class ApInvoiceController extends SalesController
             ->orderBy('I.item_code')
             ->get(array_filter([
                 'I.id', 'I.item_code', 'I.description', 'I.price', 'I.last_unit_cost', 'I.inventory_qty', 'I.unit_type_id',
-                $glCol ? "I.{$glCol} as gl_account" : null,
+                $invCol && $cosCol ? DB::raw("COALESCE(NULLIF(TRIM(I.{$invCol}), ''), I.{$cosCol}) as gl_account")
+                    : ($glCol ? "I.{$glCol} as gl_account" : null),
                 DB::raw("COALESCE(T.name, '') as tax_type"),
                 DB::raw("COALESCE(U.name, '') as unit"),
             ]))
@@ -399,11 +445,10 @@ abstract class ApInvoiceController extends SalesController
                 'id'               => $i->id,
                 'item_code'        => $i->item_code,
                 'description'      => $i->description,
-                // purchases / expenses use the cost
                 'price'            => (float) $i->last_unit_cost > 0 ? (float) $i->last_unit_cost : (float) $i->price,
                 'inventory_qty'    => $i->inventory_qty,
                 'unit_type_id'     => $i->unit_type_id,
-                'gl_sales_account' => $i->gl_account ?? null,   // = purchase / expense account
+                'gl_sales_account' => $i->gl_account ?? null,
                 'tax_type'         => $i->tax_type,
                 'unit'             => $i->unit,
             ]);
@@ -858,6 +903,9 @@ abstract class ApInvoiceController extends SalesController
                 ]);
             }
  
+            // direct buy → stock in (an invalid / scanned-invalid record doesn't)
+            if ($record !== 'invalid') $this->apStockMove($invoiceNo, +1, true);
+
             return response()->json(['id' => $id, 'invoice_no' => $invoiceNo]);
         });
     }
@@ -927,6 +975,9 @@ abstract class ApInvoiceController extends SalesController
             DB::table(self::M)->where('id', $inv->id)->update($this->apOnly(self::M, $master));
 
             // lines: replaced (same fields as a new invoice; invoice no., audit status and added_by kept)
+            // stock: take back what the old lines brought in, then the new lines bring theirs (VOID / invalid: none)
+            $counts = $this->apRecord($inv) !== 'invalid' && (int) $inv->invoice_status_id !== 5;
+            if ($counts) $this->apStockMove($inv->invoice_no, -1);
             DB::table(self::D)->where('invoice_no', $inv->invoice_no)->delete();
             foreach ($lineRows as $l) {
                 DB::table(self::D)->insert($this->apOnly(self::D, $l + [
@@ -948,6 +999,8 @@ abstract class ApInvoiceController extends SalesController
                     'updated_at'             => now(),
                 ]));
             }
+
+            if ($counts) $this->apStockMove($inv->invoice_no, +1, true);
 
             return response()->json(['message' => 'Invoice updated.', 'id' => $inv->id, 'invoice_no' => $inv->invoice_no]);
         });
@@ -1011,7 +1064,10 @@ abstract class ApInvoiceController extends SalesController
         if ($this->apRecord($inv) !== 'invalid') return response()->json(['message' => 'Only invalid records can be posted.'], 422);
         if ($this->apLocked($this->caidFor($request), [$inv->declared_month])) return response()->json(['message' => 'Declared Month is disabled'], 422);
 
-        DB::table(self::M)->where('id', $inv->id)->update(['record_status' => 'posted', 'updated_at' => now()]);
+        DB::transaction(function () use ($inv) {
+            DB::table(self::M)->where('id', $inv->id)->update(['record_status' => 'posted', 'updated_at' => now()]);
+            $this->apStockMove($inv->invoice_no, +1, true);              // now a real purchase → stock in
+        });
         return response()->json(['message' => "{$inv->invoice_no} posted"]);
     }
 
@@ -1184,7 +1240,7 @@ abstract class ApInvoiceController extends SalesController
             'scan_id'         => $scan->id,
             'filename'        => $scan->filename,
             'document_no'     => implode('-', array_unique($docNos)),
-            'customer_id'     => $vendors->count() === 1 ? $vendors->first()->id : null,   // = vendor
+            'customer_id'     => $vendors->count() === 1 ? $vendors->first()->id : null, // = vendor
             'customers'       => $vendors,
             'tins'            => $tins,
             'names'           => $names,

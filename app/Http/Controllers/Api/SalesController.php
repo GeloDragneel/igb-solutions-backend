@@ -882,6 +882,32 @@ class SalesController extends Controller
     {
         return $this->save($request, $id);
     }
+    /* ---------- qty on hand (m_items.inventory_qty) follows the sales ----------
+       a counted invoice (posted / for collection, not VOID / CANCEL, not invalid) takes its Stock Items out
+       $sign −1 = stock out (save / post) · +1 = give it back (before an edit, on VOID / CANCEL) */
+    private function salesCounts($inv): bool
+    {
+        if (!$inv || ($inv->trans_type ?? 'posted') === 'invalid') return false;
+        $name = (string) InvoiceStatus::where('id', $inv->invoice_status_id)->value('name');
+        return !preg_match('/VOID|CANCEL/i', $name);
+    }
+
+    private function salesStockMove(string $invoiceNo, int $sign): void
+    {
+        if (!\Illuminate\Support\Facades\Schema::hasColumn('m_items', 'inventory_qty')) return;
+        $lines = DB::table('t_sales_invoice_detail as L')
+            ->join('m_items as I', 'I.id', '=', 'L.item_id')
+            ->where('L.invoice_no', $invoiceNo)
+            ->where('I.item_class_id', \App\Services\InventoryCosting::STOCK_ITEM_CLASS)
+            ->get(['L.item_id', 'L.unit_type_id', 'L.quantity']);
+        foreach ($lines as $l) {
+            $base = round((float) $l->quantity * \App\Services\InventoryCosting::factor((int) $l->item_id, $l->unit_type_id), 4);
+            if ($base == 0.0) continue;
+            DB::table('m_items')->where('id', $l->item_id)
+                ->update(['inventory_qty' => DB::raw('COALESCE(inventory_qty, 0) + ' . ($sign * $base))]);
+        }
+    }
+
     private function save(Request $request, ?int $id){
         $d = $request->validate([
             'customer_id'      => ['nullable', 'integer'],
@@ -1068,6 +1094,9 @@ class SalesController extends Controller
                 'trans_type'             => $transType,
             ])->save();
 
+            // qty on hand: the old lines give their stock back, the new lines take theirs (see salesStockMove)
+            if ($existing && $this->salesCounts($existing)) $this->salesStockMove($invoice->invoice_no, +1);
+
             // replace the lines
             $invoice->details()->delete();
             $invoice->details()->createMany(array_map(fn ($l) => $l + [
@@ -1085,6 +1114,7 @@ class SalesController extends Controller
                 '2307_it_declared_month' => $invoice->{'2307_it_declared_month'},
                 'trans_type'             => $transType,
             ], $lineRows));
+            if ($this->salesCounts($invoice)) $this->salesStockMove($invoice->invoice_no, -1);
             if ($scan) {
                 $scan->update([
                     'trans_status' => $scanStatus,
@@ -1131,6 +1161,7 @@ class SalesController extends Controller
         if (!$statusId) return response()->json(['message' => "Add a '{$d['status']}' row to m_invoice_status first."], 422);
 
         DB::transaction(function () use ($inv, $statusId) {
+            if ($this->salesCounts($inv)) $this->salesStockMove($inv->invoice_no, +1);      // VOID / CANCEL → the stock comes back
             $inv->forceFill(['invoice_status_id' => $statusId])->save();      // → SalesInvoiceMasterObserver (VOID → collections deleted)
             DB::table('t_sales_invoice_detail')->where('invoice_no', $inv->invoice_no)
                 ->update(['invoice_status_id' => $statusId, 'updated_at' => now()]);
@@ -1658,7 +1689,7 @@ class SalesController extends Controller
 
         $inv = SalesInvoiceMaster::where('id', $id)
             ->where('added_by', $addedBy)
-            ->first(['id', 'invoice_no', 'trans_type', 'declared_month']);
+            ->first(['id', 'invoice_no', 'trans_type', 'declared_month', 'invoice_status_id']);
         if (!$inv) return response()->json(['message' => 'Invoice not found.'], 404);
 
         if ($inv->trans_type !== 'invalid') {
@@ -1675,6 +1706,8 @@ class SalesController extends Controller
             SalesInvoiceDetail::where('invoice_no', $inv->invoice_no)
                 ->where('added_by', $addedBy)
                 ->update(['trans_type' => 'posted']);
+
+            if ($this->salesCounts($inv)) $this->salesStockMove($inv->invoice_no, -1);   // now a real sale → stock out
         });
 
         return response()->json(['message' => "{$inv->invoice_no} posted"]);

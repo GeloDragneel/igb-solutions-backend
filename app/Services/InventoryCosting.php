@@ -14,8 +14,10 @@ use Illuminate\Support\Facades\Schema;
  *
  * Stock in  : beginning balance (t_beg_balance_product, earliest one per item)
  *             + Receive Inventory (t_grn_detail, not void)
- *             (AP lines – t_purchase_expense_detail – are not used)
+ *             + direct buys: Purchases bill lines (t_purchase_expense_detail, trans_type Purchases, posted / for payment,
+ *               not void) whose account is NOT a 2xxxx payable (a line on AP pays goods already received → not stock again)
  * Stock out : posted sales lines (t_sales_invoice_detail, not void)
+ * Bills and sales lines are counted in base units: qty × the unit's value on the product (1 BOX of 12 = 12).
  * Only m_item_class 1 = Stock Item.  Same date: stock-in before sales.
  * Selling more than what is on hand: the missing units use the last known cost (else the item's last unit cost).
  *
@@ -81,6 +83,24 @@ class InventoryCosting
         return $parts ? '(' . implode('+', $parts) . ')' : '0';
     }
 
+    /** base units in one unit of the item (the unit's value on Setup → Products → Unit List; none / 0 → 1) */
+    public static function factor(int $itemId, $unitTypeId): float
+    {
+        static $map = null;
+        if (!$unitTypeId) return 1.0;
+        if ($map === null) {
+            $map = [];
+            $t = (new \App\Models\ProductUnit)->getTable();
+            if (Schema::hasTable($t)) {
+                foreach (DB::table($t)->get(['product_id', 'unit_type_id', 'description']) as $u) {
+                    $v = (float) $u->description;
+                    if ($v > 0) $map[$u->product_id . '|' . $u->unit_type_id] = $v;
+                }
+            }
+        }
+        return $map[$itemId . '|' . $unitTypeId] ?? 1.0;
+    }
+
     /** every stock movement of these logins, sorted: [item, date, 0 in | 1 out, seq, qty, unit cost | sales line id, item cost] */
     private static function events(array $ids): array
     {
@@ -125,15 +145,31 @@ class InventoryCosting
             }
         }
 
-        // (AP lines – t_purchase_expense_detail – are NOT used for the cost of sales)
+        // 3) direct buys: Purchases bill lines on a non-payable account (same rule as ApInvoiceController::apStockMove)
+        if (self::cols('t_purchase_expense_detail') && in_array('item_id', self::cols('t_purchase_expense_detail'), true)) {
+            $pqty = self::pick('t_purchase_expense_detail', ['quantity', 'qty']);
+            if ($pqty) {
+                $q = $stockItems(DB::table('t_purchase_expense_detail as X')->join('t_purchase_expense_master as M', 'M.invoice_no', '=', 'X.invoice_no'), 'X.item_id')
+                    ->whereIn('M.added_by', $ids)
+                    ->whereRaw('LOWER(M.trans_type) = ?', ['purchases'])
+                    ->where('M.invoice_status_id', '<>', 5)
+                    ->where(fn ($w) => $w->whereNull('M.record_status')->orWhereIn('M.record_status', ['posted', 'billing']))
+                    ->where(fn ($w) => $w->whereNull('X.account_code')->orWhere('X.account_code', 'not like', '2%'));
+                $amt = self::amountSql('t_purchase_expense_detail', 'X');
+                foreach ($q->selectRaw("X.item_id, X.unit_type_id AS u, M.transaction_date AS d, X.{$pqty} AS q, {$amt} AS amt")->get() as $r) {
+                    $qty = (float) $r->q * self::factor((int) $r->item_id, $r->u);
+                    if ($qty > 0) $events[] = [(int) $r->item_id, substr((string) $r->d, 0, 10), 0, $seq++, $qty, (float) $r->amt / $qty];
+                }
+            }
+        }
 
         // 4) sales
         $sales = $stockItems(DB::table('t_sales_invoice_detail as X'), 'X.item_id')
             ->whereIn('X.added_by', $ids)->where('X.invoice_status_id', '<>', 5)->where('X.trans_type', 'posted')
             ->orderBy('X.id')
-            ->get(['X.id', 'X.item_id', 'X.transaction_date as d', 'X.quantity as q', 'I.last_unit_cost as luc']);
+            ->get(['X.id', 'X.item_id', 'X.unit_type_id as u', 'X.transaction_date as d', 'X.quantity as q', 'I.last_unit_cost as luc']);
         foreach ($sales as $r) {
-            $events[] = [(int) $r->item_id, substr((string) $r->d, 0, 10), 1, $seq++, (float) $r->q, (int) $r->id];
+            $events[] = [(int) $r->item_id, substr((string) $r->d, 0, 10), 1, $seq++, (float) $r->q * self::factor((int) $r->item_id, $r->u), (int) $r->id];
         }
 
         // the item's own cost (Specific + fallback when nothing was received)

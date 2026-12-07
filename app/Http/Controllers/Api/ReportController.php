@@ -3186,7 +3186,7 @@ class ReportController extends SalesController
                     'month'    => $ym,
                     'label'    => $m->format('M Y'),
                     'filename' => $one['dat']['filename'],
-                    'content'  => $one['dat']['content'],                                  // null = that month has errors
+                    'content'  => $one['dat']['content'], // null = that month has errors
                     'errors'   => count($one['validation']['errors'] ?? []),
                 ];
             }

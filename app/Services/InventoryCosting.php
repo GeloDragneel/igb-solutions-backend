@@ -28,6 +28,8 @@ use Illuminate\Support\Facades\Schema;
 class InventoryCosting
 {
     public const STOCK_ITEM_CLASS = 1;
+    // m_item_class with stock / cost of sales: 1 Stock Item, 2 Master Stock Item, 3 Serialized Stock Item, 8 Assembly
+    public const STOCK_ITEM_CLASSES = [1, 2, 3, 8];
     public const METHODS = ['FIFO', 'WAC', 'SPECIFIC'];
 
     private static array $cache = [];
@@ -109,7 +111,7 @@ class InventoryCosting
         $events = [];   // [item, date, order (0 in / 1 out), seq, qty, unit cost | sales line id]
         $seq = 0;
 
-        $stockItems = fn ($q, string $col) => $q->join('m_items as I', 'I.id', '=', $col)->where('I.item_class_id', self::STOCK_ITEM_CLASS);
+        $stockItems = fn ($q, string $col) => $q->join('m_items as I', 'I.id', '=', $col)->whereIn('I.item_class_id', self::STOCK_ITEM_CLASSES);
 
         // 1) beginning balance: the earliest one per item
         if (self::cols('t_beg_balance_product')) {

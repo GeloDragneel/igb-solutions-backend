@@ -447,7 +447,7 @@ class SalesController extends Controller
         return response()->json(['ok' => true]);
     }
     // m_item_class: only 1 = Stock Item gets the inventory / cost of sales entry
-    private const STOCK_ITEM_CLASSES = [1];
+    private const STOCK_ITEM_CLASSES = \App\Services\InventoryCosting::STOCK_ITEM_CLASSES;
 
     /* =====================================================================
    GET /api/sales/invoice/{invoiceNo}/journal   (same as doGetJournalList)
@@ -898,7 +898,7 @@ class SalesController extends Controller
         $lines = DB::table('t_sales_invoice_detail as L')
             ->join('m_items as I', 'I.id', '=', 'L.item_id')
             ->where('L.invoice_no', $invoiceNo)
-            ->where('I.item_class_id', \App\Services\InventoryCosting::STOCK_ITEM_CLASS)
+            ->whereIn('I.item_class_id', \App\Services\InventoryCosting::STOCK_ITEM_CLASSES)
             ->get(['L.item_id', 'L.unit_type_id', 'L.quantity']);
         foreach ($lines as $l) {
             $base = round((float) $l->quantity * \App\Services\InventoryCosting::factor((int) $l->item_id, $l->unit_type_id), 4);

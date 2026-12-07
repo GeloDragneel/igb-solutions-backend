@@ -217,10 +217,7 @@ abstract class ApInvoiceController extends SalesController
         if (strcasecmp($this->apType, 'Purchases') !== 0) return;                // Expenses never touch stock
         if (!in_array('inventory_qty', $this->apCols('m_items'), true)) return;
 
-        static $stockClasses = null;
-        $stockClasses ??= (DB::table('m_item_class')->get(['id', 'name'])
-            ->filter(fn ($c) => preg_match('/stock/i', (string) $c->name) && !preg_match('/non[\s-]*stock/i', (string) $c->name))
-            ->pluck('id')->map(fn ($x) => (int) $x)->values()->all()) ?: [1];
+        $stockClasses = \App\Services\InventoryCosting::STOCK_ITEM_CLASSES;   // 1 Stock, 2 Master Stock, 3 Serialized, 8 Assembly
 
         $lines = DB::table(self::D . ' as L')
             ->join('m_items as I', 'I.id', '=', 'L.item_id')
@@ -1240,7 +1237,7 @@ abstract class ApInvoiceController extends SalesController
             'scan_id'         => $scan->id,
             'filename'        => $scan->filename,
             'document_no'     => implode('-', array_unique($docNos)),
-            'customer_id'     => $vendors->count() === 1 ? $vendors->first()->id : null, // = vendor
+            'customer_id'     => $vendors->count() === 1 ? $vendors->first()->id : null,   // = vendor
             'customers'       => $vendors,
             'tins'            => $tins,
             'names'           => $names,

@@ -216,9 +216,9 @@ class ReportController extends SalesController
             ->where(fn($q) => $byDate($q, 'transaction_date'))
             ->get(['id', 'added_by', 'invoice_no', 'document_no', 'customer_id', 'account_code', 'transaction_date', 'declared_month', 'created_at', 'input_vat', 'net_of_vat', 'vat_exempt', 'non_vat', 'zero_rated', 'ex_rate', 'item_id']);
 
-        // Cost of Sales of Stock Items (m_item_class 1): cost by the Inventory Method, accounts from the item
+        // Cost of Sales of Stock / Master Stock / Serialized / Assembly items (m_item_class 1, 2, 3, 8): cost by the Inventory Method, accounts from the item
         $stockItems = DB::table('m_items')->whereIn('id', $lines->pluck('item_id')->filter()->unique()->values()->all() ?: [0])
-            ->where('item_class_id', 1)
+            ->whereIn('item_class_id', InventoryCosting::STOCK_ITEM_CLASSES)
             ->get(['id', 'gl_inventory_account', 'gl_cost_of_sales_account'])->keyBy('id');
         $lineCost = $stockItems->isNotEmpty() ? InventoryCosting::costs($ids, $account->id ?? null) : [];
 
@@ -3322,14 +3322,14 @@ class ReportController extends SalesController
 
             // COST OF SALES
             //  1) AP lines of trans_type = Purchases (every account)
-            //  2) cost of Stock Items sold (m_item_class 1), by the Inventory Method (FIFO / WAC / Specific),
+            //  2) cost of Stock / Master / Serialized / Assembly items sold (m_item_class 1, 2, 3, 8), by the Inventory Method (FIFO / WAC / Specific),
             //     on the item's cost of sales account (same entry as the Sales journal: Dr cost of sales / Cr inventory)
             $costs = InventoryCosting::costs($ids, $account->id ?? null);
             $soldLines = DB::table('t_sales_invoice_detail as x')
                 ->join('m_items as I', 'I.id', '=', 'x.item_id')
                 ->whereIn('x.added_by', $ids)->where('x.invoice_status_id', '<>', 5)->where('x.trans_type', 'posted')
                 ->whereBetween('x.declared_month', [$from, $to])
-                ->where('I.item_class_id', self::ITS_STOCK_ITEM_CLASS)
+                ->whereIn('I.item_class_id', InventoryCosting::STOCK_ITEM_CLASSES)
                 ->whereNotNull('I.gl_cost_of_sales_account')->whereNotIn('I.gl_cost_of_sales_account', ['', '0'])
                 ->whereNotNull('I.gl_inventory_account')->whereNotIn('I.gl_inventory_account', ['', '0'])
                 ->get(['x.id', 'x.invoice_no', 'x.declared_month', 'I.gl_cost_of_sales_account as code']);

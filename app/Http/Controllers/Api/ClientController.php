@@ -359,6 +359,7 @@ class ClientController extends Controller
                 $caid = DB::table('m_client_account')->insertGetId($this->onlyColumns('m_client_account',
                     $this->cleanAccount($a) + ['client_num' => $num, 'created_at' => now(), 'updated_at' => now()]));
                 $uid = $this->saveLogin((int) $caid, $a['login'] ?? null, $by);
+                if ($uid) $this->seedDiscounts((int) $uid);   // Discount List: PWD 20% · Senior Citizen 20%
                 if ($uid) $this->applyCoa($uid, $a['nob_id'] ?? null, array_key_exists('coa', $a) ? $a['coa'] : null);
             }
             // valid IDs typed before the first save (at least one is required)
@@ -506,6 +507,7 @@ class ClientController extends Controller
         DB::transaction(function () use ($row, $d, $by) {
             $caid = DB::table('m_client_account')->insertGetId($this->onlyColumns('m_client_account', $row));
             $uid = $this->saveLogin((int) $caid, $d['login'] ?? null, $by);
+            if ($uid) $this->seedDiscounts((int) $uid);   // Discount List: PWD 20% · Senior Citizen 20%
             if ($uid) $this->applyCoa($uid, $d['nob_id'] ?? null, array_key_exists('coa', $d) ? $d['coa'] : null);
         });
         return response()->json(['accounts' => $this->accountsOf($num), 'message' => 'Business account added.'], 201);
@@ -522,6 +524,7 @@ class ClientController extends Controller
         $done = DB::transaction(function () use ($id, $d, $by) {
             DB::table('m_client_account')->where('id', $id)->update($this->cleanAccount($d) + ['updated_at' => now()]);
             $uid = $this->saveLogin($id, $d['login'] ?? null, $by) ?: $this->loginOf($id);
+            if ($uid) $this->seedDiscounts((int) $uid);   // Discount List: PWD 20% · Senior Citizen 20% (only when missing)
             abort_if(!$uid && !empty($d['coa']), 422, 'This account has no login, so its Charts of account can\'t be saved. Add a username on the Login tab first.');
             // Charts of account tab: ticked accounts of the nature's chart → inserted / updated in m_charts_of_account
             return ($uid && array_key_exists('coa', $d) && $d['coa'] !== null) ? $this->applyCoa($uid, $d['nob_id'] ?? null, $d['coa']) : null;
@@ -735,6 +738,7 @@ class ClientController extends Controller
         $by = $request->user()?->id;
         $done = DB::transaction(function () use ($id, $a, $d, $by) {
             $uid = $this->saveLogin($id, $d['login'] ?? null, $by) ?: $this->loginOf($id);
+            if ($uid) $this->seedDiscounts((int) $uid);   // Discount List: PWD 20% · Senior Citizen 20% (only when missing)
             if (!array_key_exists('coa', $d) || $d['coa'] === null) return null;
             abort_if(!$uid && !empty($d['coa']), 422, 'This account has no login, so its Charts of account can\'t be saved. Add a username on the Login tab first.');
             return $uid ? $this->applyCoa($uid, $a->nob_id ?? null, $d['coa']) : null;
@@ -744,6 +748,20 @@ class ClientController extends Controller
             'coa'     => $done ? ['added' => $done[0], 'updated' => $done[1]] : null,
             'message' => $done ? "Charts of account: {$done[0]} added, {$done[1]} updated." : 'Saved.',
         ]);
+    }
+
+    /** Setup → Discount List defaults of a login: PWD 20% and Senior Citizen 20% (m_discount_list, skipped when already there) */
+    private function seedDiscounts(int $userId): void
+    {
+        if (!Schema::hasTable('m_discount_list')) return;
+        $cols = array_flip(Schema::getColumnListing('m_discount_list'));
+        $now = now();
+        foreach (['PWD' => 20, 'SENIOR CITIZEN' => 20] as $name => $pct) {
+            if (DB::table('m_discount_list')->where('added_by', $userId)->whereRaw('UPPER(TRIM(description)) = ?', [$name])->exists()) continue;
+            DB::table('m_discount_list')->insert(array_intersect_key([
+                'description' => $name, 'value' => $pct, 'added_by' => $userId, 'created_at' => $now, 'updated_at' => $now,
+            ], $cols));
+        }
     }
 
     public function mySaveTwa(Request $request)

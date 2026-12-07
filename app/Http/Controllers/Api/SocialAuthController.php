@@ -315,6 +315,53 @@ class SocialAuthController extends Controller
     }
 
     /**
+     * new client → Charts of Account from the general default chart (m_nature_coa_template, nature_of_business_id NULL)
+     * same columns as ClientController::applyCoa · codes it already has are left alone
+     * (when the nature of business is picked later in Settings → Business Accounts, that nature's chart is applied on top)
+     */
+    private function seedCoa(int $userId): void
+    {
+        if (!Schema::hasTable('m_nature_coa_template') || !Schema::hasTable('m_charts_of_account')) return;
+        $rows = DB::table('m_nature_coa_template')->whereNull('nature_of_business_id')->orderBy('account_code')->get();
+        if ($rows->isEmpty()) return;
+
+        $have = DB::table('m_charts_of_account')->where('added_by', $userId)->pluck('account_code')->map(fn ($c) => (string) $c)->flip();
+        $cols = array_flip(Schema::getColumnListing('m_charts_of_account'));
+        $max = collect(Schema::getColumns('m_charts_of_account'))->mapWithKeys(fn ($c) => [$c['name'] => (int) (preg_match('/char\((\d+)\)/i', (string) $c['type'], $m) ? $m[1] : 0)]);
+        $fit = fn ($col, $v) => ($v !== null && ($n = (int) ($max[$col] ?? 0)) > 0) ? mb_substr((string) $v, 0, $n) : $v;
+        $now = now();
+        $insert = [];
+        foreach ($rows as $r) {
+            $code = (string) $r->account_code;
+            if (isset($have[$code])) continue;
+            $have[$code] = true;
+            $insert[] = array_intersect_key([
+                'account_code' => $code, 'added_by' => $userId,
+                'root_name' => (string) $r->root_name, 'account_name' => $fit('account_name', $r->account_name),
+                'account_type' => $fit('account_type', $r->account_type), 'description' => $fit('description', $r->description ?? null),
+                'is_for_paid' => (int) ($r->is_for_paid ?? 0), 'is_sales' => (int) ($r->is_sales ?? 0),
+                'is_purchases' => (int) ($r->is_purchases ?? 0), 'is_expenses' => (int) ($r->is_expenses ?? 0),
+                'created_at' => $now, 'updated_at' => $now,
+            ], $cols);
+        }
+        foreach (array_chunk($insert, 200) as $chunk) DB::table('m_charts_of_account')->insert($chunk);
+    }
+
+    /** new client → Setup → Discount List: PWD 20% and Senior Citizen 20% (m_discount_list, skipped when already there) */
+    private function seedDiscounts(int $userId): void
+    {
+        if (!Schema::hasTable('m_discount_list')) return;
+        $now = now();
+        foreach (['PWD' => 20, 'SENIOR CITIZEN' => 20] as $name => $pct) {
+            $exists = DB::table('m_discount_list')->where('added_by', $userId)->whereRaw('UPPER(TRIM(description)) = ?', [mb_strtoupper($name)])->exists();
+            if ($exists) continue;
+            DB::table('m_discount_list')->insert($this->cols('m_discount_list', [
+                'description' => $name, 'value' => $pct, 'added_by' => $userId, 'created_at' => $now, 'updated_at' => $now,
+            ]));
+        }
+    }
+
+    /**
      * POST /api/auth/signup   (public)  { token, trade_name, last_name, first_name, middle_name?, phone? }
      * → { code }  the Login page signs in with it, then opens Settings (welcome) to fill up the rest
      */
@@ -365,6 +412,10 @@ class SocialAuthController extends Controller
                 'name' => mb_substr($info['name'], 0, 150) ?: null, 'avatar' => mb_substr($info['avatar'], 0, 500) ?: null,
                 'user_type' => 'Client', 'user_id' => $uid, 'last_login_at' => $now, 'created_at' => $now, 'updated_at' => $now,
             ]);
+
+            // defaults of the new client (added_by = this login, same as Setup pages)
+            $this->seedCoa($uid);            // Charts of Account: the general default chart (m_nature_coa_template, no nature yet)
+            $this->seedDiscounts($uid);      // Discount List: PWD 20% · Senior Citizen 20%
             return $uid;
         });
         Cache::forget("social-signup:{$d['token']}");

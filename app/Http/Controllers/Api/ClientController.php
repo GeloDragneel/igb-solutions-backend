@@ -1321,7 +1321,7 @@ class ClientController extends Controller
             $a->da_id = ((int) $a->da_id) ?: null;
             $a->auditor_id = ((int) $a->auditor_id) ?: null;
             foreach (['last_name', 'first_name', 'middle_name', 'suffix'] as $k) unset($a->$k);
-            return $a;
+            return $a;                                       
         })));
     }
 

@@ -474,6 +474,76 @@ class PurchaseOrderController extends PurchaseController
         });
     }
 
+    /* PUT /api/purchase-orders/{id}   EDIT a saved PO directly (no ticket / admin approval)
+         not when VOID / CLOSED · an item already received can't go below its received qty */
+    public function poUpdate(Request $request, int $id)
+    {
+        $d = $request->validate($this->apRules());
+        $addedBy = $this->addedByFor($request);
+        $po = $this->poFind($addedBy, 'id', $id);
+        if (!$po) return response()->json(['message' => 'Purchase order not found.'], 404);
+        if ((int) $po->po_status_id === 5) return response()->json(['message' => 'This purchase order is void.'], 422);
+        if ((int) $po->po_status_id === $this->poClosedStatus()) return response()->json(['message' => 'This purchase order is closed.'], 422);
+        if (empty($d['customer_id'])) return response()->json(['message' => 'Please select vendor'], 422);
+
+        if (!empty($d['document_no']) && DB::table(self::PM)->where('added_by', $addedBy)->where('id', '<>', $po->id)
+                ->where('document_no', $d['document_no'])->where('po_status_id', '<>', 5)->exists()) {
+            return response()->json(['message' => 'Document number already in use'], 422);
+        }
+
+        $lineRows = $this->apLineRows($d['lines']);
+
+        // received already (Receive Inventory) → keep at least that qty of the item, and keep the item on the PO
+        $got = $this->poReceivedByItem($po);
+        if ($got) {
+            $newQty = [];
+            foreach ($lineRows as $l) $newQty[$l['item_id']] = ($newQty[$l['item_id']] ?? 0) + (float) $l['quantity'];
+            foreach ($got as $itemId => $rec) {
+                if ($rec > 0 && ($newQty[$itemId] ?? 0) + 0.00005 < $rec) {
+                    $name = DB::table('m_items')->where('id', $itemId)->value('description') ?: "Item #{$itemId}";
+                    return response()->json(['message' => "{$name}: {$rec} already received – the quantity can't be lower than that."], 422);
+                }
+            }
+        }
+
+        $statusId = (int) $po->po_status_id;
+        $vt = ($d['atc_vt_id'] ?? null) ? ($d['vt_month'] ?? null) : null;
+        $it = ($d['atc_it_id'] ?? null) ? ($d['it_month'] ?? null) : null;
+
+        DB::transaction(function () use ($po, $d, $lineRows, $statusId, $vt, $it, $request, $addedBy) {
+            $master = [
+                'document_no' => $d['document_no'] ?? null, 'po_date' => $d['transaction_date'],
+                'vendor_id' => (int) $d['customer_id'], 'total' => $this->r4($d['total']), 'sub_total' => $this->r4($d['sub_total']),
+                'grand_total' => $this->r4($d['grand_total']), 'remarks' => $d['remarks'] ?? null,
+                'document_type_id' => (int) ($d['document_type_id'] ?? 0),
+                'declared_month' => $d['declared_month'], 'currency' => $d['currency'] ?? 'PHP', 'ex_rate' => $d['ex_rate'] ?? 1,
+                'atc_vt_id' => (int) ($d['atc_vt_id'] ?? 0), '2307_vt' => $this->r4($d['2307_vt'] ?? 0),
+                'atc_it_id' => (int) ($d['atc_it_id'] ?? 0), '2307_it' => $this->r4($d['2307_it'] ?? 0),
+                'discount_type_id' => (int) ($d['discount_type_id'] ?? 0), 'discount_amount' => $this->r4($d['discount_amount'] ?? 0),
+                'account_code' => $d['account_code'] ?? null,
+                '2307_vt_declared_month' => $vt, '2307_it_declared_month' => $it, 'updated_at' => now(),
+            ] + $this->poTermIds($request->all(), $addedBy);
+            DB::table(self::PM)->where('id', $po->id)->update($this->apOnly(self::PM, $master));
+
+            DB::table(self::PD)->where('po_number', $po->po_number)->delete();
+            foreach ($lineRows as $l) {
+                DB::table(self::PD)->insert($this->apOnly(self::PD, [
+                    'po_master_id' => $po->id, 'po_number' => $po->po_number, 'item_id' => $l['item_id'],
+                    'qty' => $l['quantity'], 'price' => $l['unit_price'], 'total' => $l['amount'],
+                    'unit_type_id' => (int) ($l['unit_type_id'] ?? 0), 'account_code' => $l['account_code'],
+                    'currency' => $master['currency'], 'ex_rate' => $master['ex_rate'], 'po_status_id' => $statusId,
+                    'input_vat' => $l['input_vat'], 'net_of_vat' => $l['net_of_vat'], 'vat_exempt' => $l['vat_exempt'],
+                    'non_vat' => $l['non_vat'], 'zero_rated' => $l['zero_rated'], 'discount_amount' => $l['discount_amount'],
+                    '2307_vt_declared_month' => $vt, '2307_it_declared_month' => $it,
+                    'po_date' => $master['po_date'], 'document_no' => $master['document_no'], 'vendor_id' => $master['vendor_id'],
+                    'trans_type' => 'Purchases', 'created_at' => now(), 'updated_at' => now(),
+                ]));
+            }
+        });
+
+        return response()->json(['id' => $po->id, 'invoice_no' => $po->po_number, 'message' => "{$po->po_number} updated"]);
+    }
+
     /* POST /api/purchase-orders/{id}/ticket   EDIT / VOID for admin approval (old save_transaction_po_ticket.php) */
     public function poTicket(Request $request, int $id)
     {

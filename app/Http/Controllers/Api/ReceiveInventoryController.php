@@ -624,11 +624,22 @@ class ReceiveInventoryController extends SalesController
         $items = DB::table('m_items')->where('added_by', $by)
             ->when(in_array('item_class_id', $this->colsOf('m_items'), true), fn ($q) => $q->where('item_class_id', 1))
             ->orderBy('description')
-            ->get(array_filter(['id', 'item_code', 'description', $inv ? "$inv as inventory_account" : null]));
+            ->get(array_values(array_filter([
+                'id', 'item_code', 'description', $inv ? "$inv as inventory_account" : null,
+                in_array('gl_cost_of_sales_account', $this->colsOf('m_items'), true) ? 'gl_cost_of_sales_account as cos_account' : null,
+                in_array('last_unit_cost', $this->colsOf('m_items'), true) ? 'last_unit_cost' : null,
+            ])));
+
+        $accounts = ChartsOfAccount::where('added_by', $by)->where('root_name', '!=', '0')->orderBy('account_code')->get(['account_code', 'account_name']);
+        $find = fn (string $rx) => $accounts->first(fn ($a) => preg_match($rx, (string) $a->account_name))?->account_code;
 
         return response()->json([
-            'items'   => $items,
-            'reasons' => DB::table('m_inventory_adjustment_reasons')->orderBy('name')->get(['id', 'name']),
+            'items'    => $items,
+            'reasons'  => DB::table('m_inventory_adjustment_reasons')->orderBy('name')->get(['id', 'name']),
+            'accounts' => $accounts,
+            // default other side: gain → Inventory Gain / Other Income · loss → Inventory Loss / Shrinkage (else the item's Cost of Sales)
+            'gain_account' => $find('/inventory\s*(gain|over)|gain\s*on\s*inventory|inventory\s*variance/i') ?? $find('/other\s*income|miscellaneous\s*income/i'),
+            'loss_account' => $find('/inventory\s*(loss|short)|loss\s*on\s*inventory|shrinkage|evaporation|inventory\s*variance/i'),
         ]);
     }
 
@@ -781,13 +792,20 @@ class ReceiveInventoryController extends SalesController
             ->orderByDesc('A.transaction_date')->orderByDesc('A.id')
             ->get([
                 'A.id', 'A.transaction_date', 'A.declared_month', 'A.item_id', 'A.qty', 'A.reason_id', 'A.account_code',
+                ...array_values(array_intersect(['A.debit_account', 'A.credit_account', 'A.unit_cost', 'A.amount'],
+                    array_map(fn ($c) => "A.$c", $this->colsOf('t_inventory_adjustment')))),
                 DB::raw("COALESCE(C.account_name, '') AS account_name"),
                 DB::raw("COALESCE(I.description, '') AS item"),
                 DB::raw("COALESCE(I.item_code, '') AS item_code"),
                 DB::raw("COALESCE(R.name, '') AS reason"),
             ]);
 
-        return response()->json($rows->map(fn ($r) => (array) $r + ['transaction_date' => substr((string) $r->transaction_date, 0, 10), 'qty' => (float) $r->qty]));
+        $names = ChartsOfAccount::where('added_by', $by)->pluck('account_name', 'account_code');
+        return response()->json($rows->map(fn ($r) => [
+            'transaction_date' => substr((string) $r->transaction_date, 0, 10), 'qty' => (float) $r->qty,
+            'debit_name' => $names[$r->debit_account ?? ''] ?? '', 'credit_name' => $names[$r->credit_account ?? ''] ?? '',
+            'amount' => round((float) ($r->amount ?? 0), 2), 'unit_cost' => (float) ($r->unit_cost ?? 0),
+        ] + (array) $r));
     }
 
     /* =====================================================================
@@ -799,10 +817,13 @@ class ReceiveInventoryController extends SalesController
     {
         $d = $request->validate([
             'transaction_date' => ['required', 'date'],
-            'declared_month'   => ['required', 'date_format:Y-m'],
+            'declared_month'   => ['nullable', 'date_format:Y-m'],
             'item_id'          => ['required', 'integer', 'min:1'],
             'qty'              => ['required', 'numeric', 'not_in:0'],
             'reason_id'        => ['required', 'integer', 'min:1'],
+            'debit_account'    => ['nullable', 'string', 'max:160'],     // an account code, or "new:Account name" (made on save)
+            'credit_account'   => ['nullable', 'string', 'max:160'],
+            'unit_cost'        => ['nullable', 'numeric', 'min:0'],
         ], [
             'declared_month.required' => 'Declared Month is required',
             'item_id.min' => 'Item is required', 'reason_id.min' => 'Reason is required', 'qty.not_in' => 'Qty is required',
@@ -815,7 +836,34 @@ class ReceiveInventoryController extends SalesController
             return response()->json(['message' => 'The selected item has no inventory account (GL Inventory Account).'], 422);
         }
 
-        $row = $d + ['account_code' => $account, 'added_by' => $by, 'emp_id' => (int) ($request->user()->employee_id ?? 0), 'updated_at' => now()];
+        $d['declared_month'] = $d['declared_month'] ?? substr($d['transaction_date'], 0, 7);
+
+        // the entry: gain (qty +) Dr Inventory · Cr gain account / loss (qty −) Dr loss account · Cr Inventory, at qty × unit cost
+        $hasJ = in_array('debit_account', $this->colsOf('t_inventory_adjustment'), true);
+        $dr = $d['debit_account'] ?? null;
+        $cr = $d['credit_account'] ?? null;
+        unset($d['debit_account'], $d['credit_account'], $d['unit_cost']);
+        $extra = [];
+        if ($hasJ) {
+            $gain = (float) $d['qty'] > 0;
+            if (!$dr || !$cr) return response()->json(['message' => 'Pick the Debit and Credit accounts.'], 422);
+            // a new account typed in the popup → made in the Charts of Account (gain: under income · loss: under cost of sales)
+            foreach (['dr', 'cr'] as $side) {
+                if (str_starts_with((string) $$side, 'new:')) {
+                    $code = $this->adjNewAccount($by, trim(substr((string) $$side, 4)), $gain ? 'income' : 'expense', (int) $d['item_id']);
+                    if (!$code) return response()->json(['message' => 'Could not add the new account to the Charts of Account.'], 422);
+                    $$side = $code;
+                }
+            }
+            if ($dr === $cr) return response()->json(['message' => 'Debit and Credit must be different accounts.'], 422);
+            if ($gain ? $dr !== $account : $cr !== $account) {
+                return response()->json(['message' => ($gain ? 'Debit' : 'Credit') . " must be the item's inventory account ({$account})."], 422);
+            }
+            $cost = (float) ($request->input('unit_cost') ?? DB::table('m_items')->where('id', $d['item_id'])->value('last_unit_cost') ?? 0);
+            $extra = ['debit_account' => $dr, 'credit_account' => $cr, 'unit_cost' => round($cost, 4), 'amount' => round(abs((float) $d['qty']) * $cost, 4)];
+        }
+
+        $row = $d + $extra + ['account_code' => $account, 'added_by' => $by, 'emp_id' => (int) ($request->user()->employee_id ?? 0), 'updated_at' => now()];
 
         return DB::transaction(function () use ($id, $by, $row, $d) {
             if ($id) {
@@ -829,6 +877,58 @@ class ReceiveInventoryController extends SalesController
             $this->bumpStock($d['item_id'], (float) $d['qty']);
             return response()->json(['id' => $id, 'message' => 'Record successfully saved']);
         });
+    }
+
+    /** Charts of Account: the account with this name, else a new one next to a sibling under the right header
+     *  income  → beside "Other Income" (else beside the item's Sales account) · expense → beside the item's Cost of Sales account */
+    private function adjNewAccount(int $by, string $name, string $kind, int $itemId): ?string
+    {
+        $name = mb_substr(preg_replace('/\s+/', ' ', $name), 0, 150);
+        if ($name === '') return null;
+        $all = DB::table('m_charts_of_account')->where('added_by', $by)->get();
+        $norm = fn ($v) => strtolower(preg_replace('/[^a-z0-9]+/i', '', (string) $v));
+        if ($own = $all->first(fn ($a) => $norm($a->account_name) === $norm($name))) return (string) $own->account_code;
+
+        $posting = $all->filter(fn ($a) => (string) ($a->root_name ?? '') !== '' && (string) $a->root_name !== '0');
+        $item = DB::table('m_items')->where('id', $itemId)->first();
+        $byCode = fn ($c) => $c ? $posting->first(fn ($a) => (string) $a->account_code === (string) $c) : null;
+        $sib = $kind === 'income'
+            ? ($posting->first(fn ($a) => preg_match('/other\s*income|miscellaneous\s*income/i', (string) $a->account_name))
+                ?? $byCode($item->gl_sales_account ?? null)
+                ?? $posting->first(fn ($a) => str_starts_with((string) $a->account_code, '4')))
+            : ($byCode($item->gl_cost_of_sales_account ?? null)
+                ?? $posting->first(fn ($a) => preg_match('/cost\s*of\s*(sales|goods)/i', (string) $a->account_name))
+                ?? $posting->first(fn ($a) => str_starts_with((string) $a->account_code, '5')));
+        if (!$sib) return null;
+
+        $codes = $all->pluck('account_code')->map(fn ($c) => (string) $c)->flip();
+        $next = (int) $all->where('root_name', $sib->root_name)->max(fn ($a) => (int) $a->account_code) + 1;
+        while (isset($codes[(string) $next])) $next++;
+
+        $row = (array) $sib;
+        unset($row['id']);
+        $row['account_code'] = (string) $next;
+        $row['account_name'] = $name;
+        foreach (['created_at', 'updated_at'] as $ts) if (array_key_exists($ts, $row)) $row[$ts] = now();
+        DB::table('m_charts_of_account')->insert($row);
+        return (string) $next;
+    }
+
+    /* GET /api/inventory/stocks/adjustments/{id}/journal */
+    public function stAdjustmentJournal(Request $request, int $id)
+    {
+        $by = $this->addedByFor($request);
+        $a = DB::table('t_inventory_adjustment')->where('id', $id)->where('added_by', $by)->first();
+        if (!$a) return response()->json(['message' => 'Adjustment not found.'], 404);
+        $names = ChartsOfAccount::where('added_by', $by)->pluck('account_name', 'account_code');
+        $amt = round((float) ($a->amount ?? 0), 2);
+        $dr = $a->debit_account ?? null;
+        $cr = $a->credit_account ?? null;
+        $journal = (!$dr || !$cr || $amt <= 0) ? [] : [
+            ['account_code' => $dr, 'account_name' => $names[$dr] ?? '', 'debit' => $amt, 'credit' => 0],
+            ['account_code' => $cr, 'account_name' => $names[$cr] ?? '', 'debit' => 0, 'credit' => $amt],
+        ];
+        return response()->json(['journal' => $journal, 'collection' => []]);
     }
 
     public function stUpdateAdjustment(Request $request, int $id)

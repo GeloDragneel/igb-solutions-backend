@@ -344,6 +344,7 @@ Route::middleware('auth:sanctum')->group(function () {
     // ---------- Inventory → Internal Transfer ----------
     Route::get('/inventory/transfers', [ReceiveInventoryController::class, 'itIndex']);
     Route::get('/inventory/transfers/{transferNo}', [ReceiveInventoryController::class, 'itDetails']);
+    Route::get('/inventory/stocks/adjustments/{id}/journal', [ReceiveInventoryController::class, 'stAdjustmentJournal'])->whereNumber('id');
 
     // ---------- Task → General Journal ----------
     Route::get('/general-journal', [GeneralJournalController::class, 'gjIndex']);

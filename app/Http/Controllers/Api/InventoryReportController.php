@@ -23,6 +23,7 @@ use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
  * Costing = FIFO per item, from the first movement (beginning balance + every receipt / sale / adjustment),
  * so the cost of sales and the remaining value are right even when the period starts in the middle of the year.
  *   Received   = Receive Inventory lines (t_grn_detail, receipt not void)        qty × price
+ *            + Purchases lines (direct buy, no PO: not void, posted / billing, account not 2xxxx)   net of VAT
  *   Sold       = Sales invoice lines (t_sales_invoice_detail, not void / invalid / adjustment)
  *   Adjustment = t_inventory_adjustment (+ adds a layer at the last cost, − takes FIFO)
  *   Beginning  = t_beg_balance_product (quantity, total_cost, declared_month)
@@ -166,6 +167,22 @@ class InventoryReportController extends SalesController
             if (!(float) $r->qty) continue;
             $moves[] = ['t' => 'in', 'o' => 1, 'item' => (int) $r->item_id, 'date' => substr((string) $r->grn_date, 0, 10), 'id' => (int) $r->id,
                 'qty' => (float) $r->qty, 'cost' => (float) $r->price, 'ref' => (string) $r->grn_no];
+        }
+
+        // purchases (direct buy, no PO): stock in at its cost (net of VAT) – qty in base units
+        // same rule as ApInvoiceController::apStockMove / InventoryCosting: Purchases, not void, posted / billing, account not 2xxxx
+        foreach (DB::table('t_purchase_expense_detail as L')->join('t_purchase_expense_master as M', 'M.invoice_no', '=', 'L.invoice_no')
+            ->where('M.added_by', $by)->whereIn('L.item_id', $itemIds)
+            ->whereRaw('LOWER(M.trans_type) = ?', ['purchases'])->where('M.invoice_status_id', '<>', self::VOID)
+            ->where(fn ($w) => $w->whereNull('M.record_status')->orWhereIn('M.record_status', ['posted', 'billing']))
+            ->where(fn ($w) => $w->whereNull('L.account_code')->orWhere('L.account_code', 'not like', '2%'))
+            ->where('M.transaction_date', '<=', $to)
+            ->get(['L.id', 'L.item_id', 'L.unit_type_id', 'L.quantity', 'M.transaction_date', 'M.invoice_no', 'M.document_no',
+                DB::raw('(COALESCE(L.net_of_vat,0)+COALESCE(L.vat_exempt,0)+COALESCE(L.non_vat,0)+COALESCE(L.zero_rated,0)) AS amt')]) as $r) {
+            $qty = (float) $r->quantity * \App\Services\InventoryCosting::factor((int) $r->item_id, $r->unit_type_id);
+            if ($qty <= 0) continue;
+            $moves[] = ['t' => 'in', 'o' => 1, 'item' => (int) $r->item_id, 'date' => substr((string) $r->transaction_date, 0, 10), 'id' => 1000000000 + (int) $r->id,
+                'qty' => $qty, 'cost' => (float) $r->amt / $qty, 'ref' => (string) ($r->document_no ?: $r->invoice_no)];
         }
 
         // adjustments

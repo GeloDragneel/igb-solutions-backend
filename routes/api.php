@@ -56,6 +56,8 @@ use App\Http\Controllers\Api\AccountBeginningController;
 use App\Http\Controllers\Api\BankReconController;
 use App\Http\Controllers\Api\CourierController;
 use App\Http\Controllers\Api\TransactionImageController;
+use App\Http\Controllers\Api\ClassificationCheckController;
+use App\Http\Controllers\Api\ReceiptReaderController;
 use Illuminate\Support\Facades\Route;
 
 Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
@@ -146,6 +148,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/products/{id}/images', [ProductController::class, 'productImages'])->whereNumber('id');
     Route::get('/products/{id}/images/{imageId}', [ProductController::class, 'productImageFile'])->whereNumber(['id', 'imageId']);
     Route::get('/products/{id}/details', [ProductController::class, 'productClassDetails'])->whereNumber('id');
+    Route::post('/unit-types', [ProductController::class, 'storeUnitType']);
+    Route::post('/products/quick', [ProductController::class, 'quickProduct']);
 
     Route::get('/journals/sales', [ReportController::class, 'salesJournal']);
     Route::get('/journals/purchases', [ReportController::class, 'purchasesJournal']);
@@ -277,7 +281,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/purchase-orders/{id}/force-close', [PurchaseOrderController::class, 'poForceClose'])->whereNumber('id');
     Route::get('/purchase-orders/{poNumber}/logs', [PurchaseOrderController::class, 'poLogs']);
     Route::put('/purchase-orders/{id}', [PurchaseOrderController::class, 'poUpdate']);
-    
+
     Route::get('/importation', [ImportationController::class, 'trIndex']);
     Route::post('/importation', [ImportationController::class, 'trStore']);
     Route::get('/importation/lookups', [ImportationController::class, 'trLookups']);
@@ -314,7 +318,6 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/inventory/receive/{id}/void', [ReceiveInventoryController::class, 'riVoid'])->whereNumber('id');
     Route::get('/inventory/receive/{id}/attachment', [ReceiveInventoryController::class, 'riAttachment'])->whereNumber('id');
     Route::post('/inventory/receive/{id}/attachment', [ReceiveInventoryController::class, 'riUploadAttachment'])->whereNumber('id');
-    
     
     // ---------- Inventory → Stocks ----------
     Route::get('/inventory/stocks/lookups', [ReceiveInventoryController::class, 'stLookups']);
@@ -522,7 +525,6 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::put('/nature-coa/{nob}/{code}', [ClientController::class, 'updateNatureCoa'])->whereNumber('nob');
     Route::delete('/nature-coa/{nob}/{code}', [ClientController::class, 'destroyNatureCoa'])->whereNumber('nob');
 
-
     // Client → Master File (+ dropdowns)
     Route::get('/client-master-files', [ClientController::class, 'masterFiles']);
     Route::post('/client-master-files/{key}', [ClientController::class, 'storeMasterFile']);
@@ -564,7 +566,6 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/monitoring/scan/by-da', [MonitoringController::class, 'scanByDa']);
     Route::get('/monitoring/scan/detail', [MonitoringController::class, 'scanDetail']);
     Route::get('/monitoring/scan', [MonitoringController::class, 'scanByClient']);
-
 
     // ---------- Monitoring → Collection Monitoring (PF / Return / EO) ----------
     Route::get('/monitoring/collection/lookups', [MonitoringController::class, 'collectionLookups']);
@@ -914,24 +915,28 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::put('/couriers/{id}', [CourierController::class, 'update'])->whereNumber('id');
     Route::delete('/couriers/{id}', [CourierController::class, 'destroy'])->whereNumber('id');
 
-    Route::get('/trans-images/{module}/{id}', [\App\Http\Controllers\Api\TransactionImageController::class, 'tiIndex'])
+    Route::get('/trans-images/{module}/{id}', [TransactionImageController::class, 'tiIndex'])
         ->where(['module' => 'sales|purchases|expenses|purchase-orders', 'id' => '[0-9]+']);
-    Route::post('/trans-images/{module}/{id}', [\App\Http\Controllers\Api\TransactionImageController::class, 'tiStore'])
+    Route::post('/trans-images/{module}/{id}', [TransactionImageController::class, 'tiStore'])
         ->where(['module' => 'sales|purchases|expenses|purchase-orders', 'id' => '[0-9]+']);
-    Route::get('/trans-images/{module}/{id}/{imageId}', [\App\Http\Controllers\Api\TransactionImageController::class, 'tiShow'])
+    Route::get('/trans-images/{module}/{id}/{imageId}', [TransactionImageController::class, 'tiShow'])
         ->where(['module' => 'sales|purchases|expenses|purchase-orders', 'id' => '[0-9]+', 'imageId' => '[0-9]+']);
-    Route::delete('/trans-images/{module}/{id}/{imageId}', [\App\Http\Controllers\Api\TransactionImageController::class, 'tiDestroy'])
+    Route::delete('/trans-images/{module}/{id}/{imageId}', [TransactionImageController::class, 'tiDestroy'])
         ->where(['module' => 'sales|purchases|expenses|purchase-orders', 'id' => '[0-9]+', 'imageId' => '[0-9]+']);
 
-    Route::get('/couriers', [\App\Http\Controllers\Api\CourierController::class, 'courierIndex']);
-    Route::post('/couriers', [\App\Http\Controllers\Api\CourierController::class, 'courierStore']);
-    Route::put('/couriers/{id}', [\App\Http\Controllers\Api\CourierController::class, 'courierUpdate'])->whereNumber('id');
-    Route::delete('/couriers/{id}', [\App\Http\Controllers\Api\CourierController::class, 'courierDestroy'])->whereNumber('id');
+    Route::get('/couriers', [CourierController::class, 'courierIndex']);
+    Route::post('/couriers', [CourierController::class, 'courierStore']);
+    Route::put('/couriers/{id}', [CourierController::class, 'courierUpdate'])->whereNumber('id');
+    Route::delete('/couriers/{id}', [CourierController::class, 'courierDestroy'])->whereNumber('id');
     
-    Route::get('/classification-check', [\App\Http\Controllers\Api\ClassificationCheckController::class, 'ccMine']);
-    Route::post('/classification-check', [\App\Http\Controllers\Api\ClassificationCheckController::class, 'ccUpdate']);
-    Route::get('/classification-check/all', [\App\Http\Controllers\Api\ClassificationCheckController::class, 'ccAll']);
-    Route::get('/my-compliance', [\App\Http\Controllers\Api\ClassificationCheckController::class, 'ccCompliance']);
+    Route::get('/classification-check', [ClassificationCheckController::class, 'ccMine']);
+    Route::post('/classification-check', [ClassificationCheckController::class, 'ccUpdate']);
+    Route::get('/classification-check/all', [ClassificationCheckController::class, 'ccAll']);
+    Route::get('/my-compliance', [ClassificationCheckController::class, 'ccCompliance']);
+
+    Route::get('/receipt-reader/health', [ReceiptReaderController::class, 'health']);
+    Route::post('/receipt-reader/read',  [ReceiptReaderController::class, 'read']);
+    Route::post('/receipt-reader/learn', [ReceiptReaderController::class, 'learn']);
 
     require __DIR__ . '/api_messenger.php';
 });

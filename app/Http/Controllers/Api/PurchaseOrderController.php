@@ -297,6 +297,28 @@ class PurchaseOrderController extends PurchaseController
         $statuses = DB::table('m_pos_status')->pluck('name', 'id');
         $tickets  = RequestTicket::whereIn('reference_no', $list->pluck('po_number'))->where('is_status', 0)->pluck('ticket_no', 'reference_no');
 
+        // received (Receive Inventory) and paid (advance + payments) of this page's POs – 2 grouped queries
+        $nos = $list->pluck('po_number')->filter()->values();
+        $ordered = DB::table(self::PD)->whereIn('po_number', $nos)->groupBy('po_number')
+            ->selectRaw('po_number, SUM(qty) AS ordered, SUM(COALESCE(receive_qty, 0)) AS received')->get()->keyBy('po_number');
+        $paidBy = DB::table('t_pvoucher_detail')->whereIn('ap_invoice_no', $nos)->groupBy('ap_invoice_no')
+            ->selectRaw('ap_invoice_no, SUM(amount) AS paid')->pluck('paid', 'ap_invoice_no');
+        $receiveStatus = function ($r) use ($ordered) {
+            if ((int) $r->po_status_id === 5) return 'VOID';
+            $o = $ordered[$r->po_number] ?? null;
+            $ord = (float) ($o->ordered ?? 0);
+            $got = (float) ($o->received ?? 0);
+            if ($got <= 0.00001) return 'NOT RECEIVED';
+            return $got + 0.00001 >= $ord ? 'RECEIVED' : 'PARTIAL';
+        };
+        $payStatus = function ($r) use ($paidBy) {
+            if ((int) $r->po_status_id === 5) return 'VOID';
+            $paid = round((float) ($paidBy[$r->po_number] ?? 0), 2);
+            $total = round((float) $r->grand_total, 2);
+            if ($paid <= 0) return 'UNPAID';
+            return $paid + 0.009 >= $total ? 'PAID' : 'PARTIAL';
+        };
+
         $rows = $list->map(fn ($r) => [
             'id'               => $r->id,
             'customer_name'    => trim((string) ($vendors[$r->vendor_id] ?? '')) ?: '—',
@@ -306,6 +328,10 @@ class PurchaseOrderController extends PurchaseController
             'total'            => (float) $r->total,
             'status'           => $statuses[$r->po_status_id] ?? '',
             'ticket_no'        => $tickets[$r->po_number] ?? null,
+            'receive_status'   => $receiveStatus($r),                                   // NOT RECEIVED · PARTIAL · RECEIVED · VOID
+            'pay_status'       => $payStatus($r),                                       // UNPAID · PARTIAL · PAID · VOID
+            'paid'             => round((float) ($paidBy[$r->po_number] ?? 0), 2),
+            'grand_total'      => round((float) $r->grand_total, 2),
         ])->values();
 
         if ($paged) {

@@ -67,13 +67,138 @@ class ProductController extends SalesController
     }
 
     /* GET /api/products-lookups  (dropdowns) */
-    public function productLookups()
+    public function productLookups(Request $request)
     {
         return response()->json([
             'item_classes' => ItemClass::orderBy('name')->get(['id', 'name']),
             'tax_types'    => TaxType::orderBy('name')->get(['id', 'name']),
-            'unit_types'   => UnitType::orderBy('name')->get(['id', 'name']),
+            'unit_types'   => $this->unitTypesFor((int) $this->addedByFor($request))->get(['id', 'name']),
         ]);
+    }
+
+    /* ---------- unit types per client (m_unit_type.client_id; NULL = shared by every client) ---------- */
+
+    private function unitTypeTable(): string
+    {
+        return (new UnitType)->getTable();
+    }
+
+    private function unitTypesFor(int $addedBy)
+    {
+        $t = $this->unitTypeTable();
+        $q = DB::connection((new UnitType)->getConnectionName())->table($t)->orderBy('name');
+        if (Schema::connection((new UnitType)->getConnectionName())->hasColumn($t, 'client_id')) {
+            $q->where(fn ($w) => $w->whereNull('client_id')->orWhere('client_id', $addedBy));
+        }
+        return $q;
+    }
+
+    /* POST /api/unit-types  { name } → { id, name }  (already there – shared or this client's – → that one) */
+    public function storeUnitType(Request $request)
+    {
+        $d = $request->validate(['name' => ['required', 'string', 'max:50']], ['name.required' => 'Enter the unit name.']);
+        $addedBy = (int) $this->addedByFor($request);
+        if (!$addedBy) return response()->json(['message' => 'No client account selected.'], 422);
+        $name = mb_strtoupper(trim(preg_replace('/\s+/', ' ', $d['name'])));
+
+        $hit = (clone $this->unitTypesFor($addedBy))->whereRaw('UPPER(TRIM(name)) = ?', [$name])->first(['id', 'name']);
+        if ($hit) return response()->json(['id' => (int) $hit->id, 'name' => $hit->name, 'message' => "{$hit->name} is already in the list."]);
+
+        $conn = (new UnitType)->getConnectionName();
+        $t = $this->unitTypeTable();
+        $cols = array_flip(Schema::connection($conn)->getColumnListing($t));
+        $id = DB::connection($conn)->table($t)->insertGetId(array_intersect_key([
+            'name' => $name, 'client_id' => $addedBy, 'created_at' => now(), 'updated_at' => now(),
+        ], $cols));
+        return response()->json(['id' => (int) $id, 'name' => $name, 'message' => "Unit {$name} added."]);
+    }
+
+    /* POST /api/products/quick  { description } → the new product (typed in a search that found nothing)
+       Stock Item · VAT · next Item ID · its own accounts "Sales / Inventory / Cost of Sales - NAME" next to the other products' ones */
+    public function quickProduct(Request $request)
+    {
+        $d = $request->validate(['description' => ['required', 'string', 'max:255']], ['description.required' => 'Enter the item name.']);
+        $addedBy = (int) $this->addedByFor($request);
+        if (!$addedBy) return response()->json(['message' => 'No client account selected.'], 422);
+        $name = trim(preg_replace('/\s+/', ' ', $d['description']));
+
+        $hit = Items::where('added_by', $addedBy)->whereRaw('UPPER(TRIM(description)) = ?', [mb_strtoupper($name)])->first();
+        if ($hit) return response()->json($this->quickRow($hit) + ['message' => "{$hit->item_code} {$hit->description} is already in your products."]);
+
+        $item = (new Items)->getConnection()->transaction(function () use ($addedBy, $name) {
+            $conn = (new Items)->getConnectionName();
+            $itemCols = array_flip(Schema::connection($conn)->getColumnListing('m_items'));
+            $classId = ItemClass::whereRaw("LOWER(TRIM(name)) = 'stock item'")->value('id') ?: 1;
+            $vatId = TaxType::get(['id', 'name'])->first(fn ($t) => preg_match('/^\s*vat(able)?\s*$/i', (string) $t->name))?->id;
+
+            $item = new Items();
+            $item->forceFill(array_intersect_key([
+                'item_code' => $this->nextItemCode($addedBy), 'description' => $name, 'item_class_id' => $classId, 'tax_type_id' => $vatId,
+                'gl_sales_account' => $this->quickAccount($addedBy, 'Sales', $name),
+                'gl_inventory_account' => $this->quickAccount($addedBy, 'Inventory', $name),
+                'gl_cost_of_sales_account' => $this->quickAccount($addedBy, 'Cost of Sales', $name),
+                'input_vat_account' => $this->sharedAccount($addedBy, 'input_vat_account'),
+                'output_vat_account' => $this->sharedAccount($addedBy, 'output_vat_account'),
+                'price' => 0, 'last_unit_cost' => 0, 'minimum_stock' => 0, 'reorder_quantity' => 0, 'life_type' => 'infinite',
+                'sold_by_qty' => 1, 'sold_by_amount' => 0, 'is_active' => 1, 'added_by' => $addedBy,
+            ], $itemCols))->save();
+            return $item;
+        });
+        return response()->json($this->quickRow($item) + ['message' => "{$item->item_code} {$item->description} added to your products."]);
+    }
+
+    private function quickRow(Items $i): array
+    {
+        return ['id' => (int) $i->id, 'item_code' => $i->item_code, 'description' => $i->description,
+            'item_class_id' => $i->item_class_id, 'last_unit_cost' => (float) $i->last_unit_cost, 'price' => (float) $i->price];
+    }
+
+    /** next Item ID: the highest number + 1, same length ("007" → "008"); none yet → "001" */
+    private function nextItemCode(int $addedBy): string
+    {
+        $codes = Items::where('added_by', $addedBy)->pluck('item_code')->filter(fn ($c) => preg_match('/^\d+$/', (string) $c));
+        $max = $codes->max(fn ($c) => (int) $c) ?? 0;
+        $len = max(3, (int) $codes->max(fn ($c) => strlen((string) $c)));
+        do {
+            $code = str_pad((string) ++$max, $len, '0', STR_PAD_LEFT);
+        } while (Items::where('added_by', $addedBy)->where('item_code', $code)->exists());
+        return $code;
+    }
+
+    /** the account the other products use most for this column (Input / Output VAT are shared) */
+    private function sharedAccount(int $addedBy, string $col): ?string
+    {
+        return Items::where('added_by', $addedBy)->whereNotNull($col)->where($col, '<>', '')
+            ->groupBy($col)->orderByRaw('COUNT(*) DESC')->value($col);
+    }
+
+    /** "Prefix - NAME": the existing one, else a new account under the same header as the other "Prefix - …" accounts
+     *  (copied from one of them, next free code); no such account yet → the products' most used one */
+    private function quickAccount(int $addedBy, string $prefix, string $name): ?string
+    {
+        if (!Schema::hasTable('m_charts_of_account')) return null;
+        $coa = DB::table('m_charts_of_account')->where('added_by', $addedBy);
+        $want = $this->coaNorm("{$prefix} - {$name}");
+        $all = (clone $coa)->get();
+        if ($own = $all->first(fn ($a) => $this->coaNorm((string) $a->account_name) === $want)) return (string) $own->account_code;
+
+        $sib = $all->filter(fn ($a) => preg_match('/^' . preg_quote($prefix, '/') . '\s*-\s*/i', (string) $a->account_name)
+            && (string) ($a->root_name ?? '') !== '' && (string) $a->root_name !== '0')->sortByDesc('account_code')->first();
+        if (!$sib) {
+            $col = ['Sales' => 'gl_sales_account', 'Inventory' => 'gl_inventory_account', 'Cost of Sales' => 'gl_cost_of_sales_account'][$prefix];
+            return $this->sharedAccount($addedBy, $col);
+        }
+        $codes = $all->pluck('account_code')->map(fn ($c) => (string) $c)->flip();
+        $next = (int) $all->where('root_name', $sib->root_name)->max(fn ($a) => (int) $a->account_code) + 1;
+        while (isset($codes[(string) $next])) $next++;
+
+        $row = (array) $sib;
+        unset($row['id']);
+        $row['account_code'] = (string) $next;
+        $row['account_name'] = mb_substr("{$prefix} - {$name}", 0, 150);
+        foreach (['created_at', 'updated_at'] as $ts) if (array_key_exists($ts, $row)) $row[$ts] = now();
+        DB::table('m_charts_of_account')->insert($row);
+        return (string) $next;
     }
 
     private function ownItem(Request $request, int $id): ?Items
@@ -206,6 +331,8 @@ class ProductController extends SalesController
             'components.*.id'          => ['nullable', 'integer'],
             'components.*.component_item_id' => ['required', 'integer', 'min:1'],
             'components.*.quantity'    => ['required', 'numeric', 'gt:0'],
+            'components.*.unit_type_id' => ['nullable', 'integer'],                     // the component's unit (PC, BOX, LITER …)
+            'components.*.unit_qty'    => ['nullable', 'numeric', 'gt:0'],               // base units in that unit (BOX = 12)
         ];
     }
 
@@ -226,6 +353,7 @@ class ProductController extends SalesController
             'serials.*.serial_no.required'   => 'A serial number row is empty.',
             'components.*.component_item_id.required' => 'Pick the item on every component row.',
             'components.*.quantity.gt'       => 'Component quantity must be more than 0.',
+            'components.*.unit_qty.gt'       => 'Component unit qty must be more than 0.',
         ];
     }
 
@@ -355,9 +483,14 @@ class ProductController extends SalesController
                 ]);
             }
             if (array_key_exists('components', $d) && $hasTable('m_item_components')) {
+                // unit + unit qty only once the migration added the columns
+                $unitCols = Schema::connection((new Items)->getConnectionName())->hasColumn('m_item_components', 'unit_type_id');
                 $this->pcSync('m_item_components', $item->id, $addedBy, $d['components'] ?? [], fn ($r, $i) => [
                     'component_item_id' => (int) $r['component_item_id'], 'quantity' => $r['quantity'], 'sort_order' => $i,
-                ]);
+                ] + ($unitCols ? [
+                    'unit_type_id' => !empty($r['unit_type_id']) ? (int) $r['unit_type_id'] : null,
+                    'unit_qty'     => isset($r['unit_qty']) && (float) $r['unit_qty'] > 0 ? (float) $r['unit_qty'] : 1,
+                ] : []));
             }
         });
 
@@ -508,7 +641,8 @@ class ProductController extends SalesController
             'components' => $has('m_item_components') ? $this->pcTable('m_item_components as C')
                 ->leftJoin('m_items as I', 'I.id', '=', 'C.component_item_id')
                 ->where('C.item_id', $id)->orderBy('C.sort_order')->orderBy('C.id')
-                ->get(['C.id', 'C.component_item_id', 'C.quantity', 'I.item_code', 'I.description', 'I.last_unit_cost']) : [],
+                ->get(array_merge(['C.id', 'C.component_item_id', 'C.quantity', 'I.item_code', 'I.description', 'I.last_unit_cost'],
+                    Schema::connection((new Items)->getConnectionName())->hasColumn('m_item_components', 'unit_type_id') ? ['C.unit_type_id', 'C.unit_qty'] : [])) : [],
         ]);
     }
 

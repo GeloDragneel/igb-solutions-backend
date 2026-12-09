@@ -193,13 +193,8 @@ class ReceiveInventoryController extends SalesController
             ->map(fn ($p) => ['ref' => $p->po_number, 'type' => 'PO',
                 'label' => 'PO ' . ($p->document_no ?: $p->po_number) . ' · ' . substr((string) $p->po_date, 0, 10)]);
 
-        $aps = DB::table('t_purchase_expense_master')->where('added_by', $addedBy)->where('vendor_id', $d['vendor_id'])
-            ->whereRaw("LOWER(trans_type) = 'purchases'")->where('invoice_status_id', '<>', 5)->orderByDesc('id')->limit(100)
-            ->get(['invoice_no', 'document_no', 'transaction_date'])
-            ->map(fn ($p) => ['ref' => $p->invoice_no, 'type' => 'AP',
-                'label' => 'Invoice ' . ($p->document_no ?: $p->invoice_no) . ' · ' . substr((string) $p->transaction_date, 0, 10)]);
-
-        return response()->json($pos->concat($aps)->values());
+        // purchase invoices are NOT a source any more: Purchases add the stock by themselves (no double count)
+        return response()->json($pos->values());
     }
 
     /* GET /api/inventory/receive/source/{ref}   header amounts + lines (PO lines show what is still to receive) */
@@ -226,6 +221,13 @@ class ReceiveInventoryController extends SalesController
             ], 'lines' => $lines]);
         }
 
+        // a purchase invoice already added its stock (Purchases) → can't be received again here
+        if (DB::table('t_purchase_expense_master')->where('added_by', $addedBy)->where('invoice_no', $ref)->exists()) {
+            return response()->json(['message' => 'Receive Inventory is for purchase orders only. Purchases already add the stock.'], 422);
+        }
+        return response()->json(['message' => 'Reference not found.'], 404);
+
+        /* old: receive a vendor invoice (purchase) – off, it counted the stock twice
         $ap = DB::table('t_purchase_expense_master')->where('added_by', $addedBy)->where('invoice_no', $ref)->first();
         if (!$ap) return response()->json(['message' => 'Reference not found.'], 404);
 
@@ -244,6 +246,7 @@ class ReceiveInventoryController extends SalesController
             'atc_vt_id' => $ap->atc_vt_id ?: null, 'atc_it_id' => $ap->atc_it_id ?: null,
             'vt_month' => $ap->{'2307_vt_declared_month'} ?? null, 'it_month' => $ap->{'2307_it_declared_month'} ?? null,
         ], 'lines' => $lines]);
+        */
     }
 
     private function vatTypeOf(object $l): string
@@ -309,16 +312,33 @@ class ReceiveInventoryController extends SalesController
             ? DB::table('t_pvoucher_detail as D')->join('t_pvoucher_master as M', 'M.pvoucher_no', '=', 'D.pvoucher_no')
                 ->where('D.ap_invoice_no', $m->ref_data)->get(['M.bank', 'D.acc_code', 'D.amount'])
             : collect();
- 
+
+        // ADVANCE on the PO (Dr Advances to Suppliers when it was paid) → applied here: Dr Accounts Payable · Cr Advances
+        // first receipt first: what earlier receipts of the same PO already used is not applied again; never more than this receipt
+        $adv = $m->ref_data ? PayBillController::advanceAccount($addedBy) : null;
+        $advPaid = $adv ? round((float) $pays->where('acc_code', $adv->account_code)->sum('amount'), 2) : 0.0;
+        $applied = 0.0;
+        if ($advPaid > 0) {
+            $before = (float) $this->base($addedBy)->where('ref_data', $m->ref_data)->where('invoice_status_id', '<>', self::STATUS_VOID)
+                ->where('id', '<', $m->id)->sum('grand_total');
+            $applied = round(max(0, min((float) $m->grand_total, $advPaid - $before)), 2);
+        }
+
         $payment = [];
-        foreach ($pays->groupBy(fn ($p) => $p->acc_code ?: self::AP_ACCOUNT) as $code => $g) {
+        if ($applied > 0) {
+            $payment[] = ['account_code' => self::AP_ACCOUNT, 'account_name' => (string) ($names[self::AP_ACCOUNT] ?? 'Accounts Payable'), 'debit' => $applied, 'credit' => 0];
+            $payment[] = ['account_code' => (string) $adv->account_code, 'account_name' => (string) $adv->account_name, 'debit' => 0, 'credit' => $applied];
+        }
+        // payments of the payable (after receiving): Dr Accounts Payable · Cr Cash / Bank
+        $paysAp = $adv ? $pays->filter(fn ($p) => $p->acc_code !== $adv->account_code) : $pays;
+        foreach ($paysAp->groupBy(fn ($p) => $p->acc_code ?: self::AP_ACCOUNT) as $code => $g) {
             $payment[] = ['account_code' => (string) $code, 'account_name' => (string) ($names[$code] ?? ''), 'debit' => round((float) $g->sum('amount'), 2), 'credit' => 0];
         }
-        foreach ($pays->groupBy(fn ($p) => $p->bank ?: '0') as $code => $g) {
+        foreach ($paysAp->groupBy(fn ($p) => $p->bank ?: '0') as $code => $g) {
             $payment[] = ['account_code' => (string) $code, 'account_name' => (string) ($names[$code] ?? ''), 'debit' => 0, 'credit' => round((float) $g->sum('amount'), 2)];
         }
- 
-        return response()->json(['journal' => $rows, 'collection' => $payment, 'collection_label' => 'PAYMENT']);
+
+        return response()->json(['journal' => $rows, 'collection' => $payment, 'collection_label' => $applied > 0 ? 'ADVANCE APPLIED & PAYMENT' : 'PAYMENT']);
     }
 
     /* =====================================================================
@@ -381,6 +401,12 @@ class ReceiveInventoryController extends SalesController
             $existing = $this->base($addedBy)->where('id', $id)->first();
             if (!$existing) return response()->json(['message' => 'Receive Inventory not found.'], 404);
             if ((int) $existing->invoice_status_id === self::STATUS_VOID) return response()->json(['message' => 'This record is void.'], 422);
+        }
+
+        // purchase invoices add their own stock (Purchases) → not received here (no double count)
+        $apRefs = array_values(array_filter(array_merge([$d['ref_data'] ?? null], array_column($d['lines'], 'invoice_no'))));
+        if ($apRefs && DB::table('t_purchase_expense_master')->where('added_by', $addedBy)->whereIn('invoice_no', $apRefs)->exists()) {
+            return response()->json(['message' => 'Receive Inventory is for purchase orders only. Purchases already add the stock.'], 422);
         }
 
         $rows = $this->lineRows($d['lines']);
@@ -534,6 +560,35 @@ class ReceiveInventoryController extends SalesController
         return null;
     }
 
+    /* ---------- the movement sources ----------
+       stock in : 1) PO → Receive Inventory (t_grn_detail)   2) Purchases (direct buy, t_purchase_expense_detail)
+       stock out: sales · adjustments ± */
+
+    /** Purchases lines that add stock (same rule as ApInvoiceController::apStockMove / InventoryCosting):
+     *  trans_type Purchases, not void, posted / billing, account not a 2xxxx payable */
+    private function purchases(int $by, int $item)
+    {
+        return DB::table('t_purchase_expense_detail as L')
+            ->join('t_purchase_expense_master as M', 'M.invoice_no', '=', 'L.invoice_no')
+            ->where('M.added_by', $by)->where('L.item_id', $item)
+            ->whereRaw('LOWER(M.trans_type) = ?', ['purchases'])
+            ->where('M.invoice_status_id', '<>', self::STATUS_VOID)
+            ->where(fn ($w) => $w->whereNull('M.record_status')->orWhereIn('M.record_status', ['posted', 'billing']))
+            ->where(fn ($w) => $w->whereNull('L.account_code')->orWhere('L.account_code', 'not like', '2%'));
+    }
+
+    /** purchases of one item in base units (1 BOX of 12 = 12) → [date key => qty] */
+    private function purchasedBy(int $by, int $item, string $fromDate, string $toDate, ?string $mode): array
+    {
+        $out = [];
+        foreach ($this->purchases($by, $item)->whereBetween('M.transaction_date', [$fromDate, $toDate])
+                     ->get(['M.transaction_date as d', 'L.quantity as q', 'L.unit_type_id as u']) as $r) {
+            $k = $mode === 'MONTH' ? substr((string) $r->d, 0, 7) : ($mode === 'DAY' ? substr((string) $r->d, 0, 10) : 'all');
+            $out[$k] = ($out[$k] ?? 0) + (float) $r->q * \App\Services\InventoryCosting::factor($item, $r->u);
+        }
+        return $out;
+    }
+
     /* ---------- the three movement sources (each returns a query with: d = date, qty) ---------- */
     private function deliveries(int $by, int $item)
     {
@@ -621,6 +676,7 @@ class ReceiveInventoryController extends SalesController
     {
         $opening = (float) DB::table('t_beg_balance_product')->where('added_by', $by)->where('item_id', $item)->sum('quantity')
             + (float) $this->deliveries($by, $item)->where('L.grn_date', '<', $from->toDateString())->sum('L.qty')
+            + (float) ($this->purchasedBy($by, $item, '1900-01-01', $from->copy()->subDay()->toDateString(), null)['all'] ?? 0)
             - (float) $this->sales($by, $item)->where('L.transaction_date', '<', $from->toDateString())->sum('L.quantity')
             + (float) $this->adjustments($by, $item)->where('L.transaction_date', '<', $from->toDateString())->sum('L.qty');
 
@@ -633,19 +689,24 @@ class ReceiveInventoryController extends SalesController
             ->selectRaw("DATE_FORMAT(L.transaction_date, '$fmt') AS k, SUM(L.quantity) AS q")->groupBy('k')->pluck('q', 'k');
         $adj = $this->adjustments($by, $item)->whereBetween('L.transaction_date', $range)
             ->selectRaw("DATE_FORMAT(L.transaction_date, '$fmt') AS k, SUM(L.qty) AS q")->groupBy('k')->pluck('q', 'k');
+        $buy = $this->purchasedBy($by, $item, $range[0], $range[1], $mode);
 
         $rows = [];
         $bal  = $opening;
         $period = $mode === 'MONTH' ? CarbonPeriod::create($from, '1 month', $to) : CarbonPeriod::create($from, '1 day', $to);
         foreach ($period as $p) {
             $k = $mode === 'MONTH' ? $p->format('Y-m') : $p->format('Y-m-d');
-            $in = (float) ($del[$k] ?? 0);
+            $got = (float) ($del[$k] ?? 0);          // PO → Receive Inventory
+            $bought = (float) ($buy[$k] ?? 0);       // Purchases (direct buy)
+            $in = $got + $bought;
             $out = (float) ($sold[$k] ?? 0);
             $a = (float) ($adj[$k] ?? 0);
             $end = $bal + $in - $out + $a;
             $rows[] = [
                 'key' => $k, 'label' => $mode === 'MONTH' ? $p->format('M Y') : $p->format('M d Y'),
-                'beginning' => round($bal, 4), 'delivery' => round($in, 4), 'sold' => round($out, 4),
+                'beginning' => round($bal, 4), 'delivery' => round($in, 4),
+                'received' => round($got, 4), 'purchased' => round($bought, 4),     // the 2 ways in (delivery = both)
+                'sold' => round($out, 4),
                 'adjustment' => round($a, 4), 'ending' => round($end, 4),
             ];
             $bal = $end;
@@ -674,8 +735,21 @@ class ReceiveInventoryController extends SalesController
         }
 
         if ($d['type'] === 'delivery') {
+            // 1) PO → Receive Inventory
             $rows = $this->deliveries($by, $item)->whereBetween('L.grn_date', [$start, $end])->orderBy('L.grn_date')
-                ->get(['L.id', 'L.grn_date as date', 'L.qty', 'L.price', 'L.total', DB::raw("COALESCE(NULLIF(L.po_number, ''), L.grn_no) AS reference")]);
+                ->get(['L.id', 'L.grn_date as date', 'L.qty', 'L.price', 'L.total', DB::raw("COALESCE(NULLIF(L.po_number, ''), L.grn_no) AS reference"),
+                    DB::raw("'Receive Inventory' AS source"), 'L.grn_no as document']);
+            // 2) Purchases (direct buy) – qty in base units
+            $amt = "(COALESCE(L.net_of_vat,0)+COALESCE(L.vat_exempt,0)+COALESCE(L.non_vat,0)+COALESCE(L.zero_rated,0))";
+            $buys = $this->purchases($by, $item)->whereBetween('M.transaction_date', [$start, $end])->orderBy('M.transaction_date')
+                ->get(['L.id', 'M.transaction_date as date', 'L.quantity as q', 'L.unit_type_id as u', DB::raw("{$amt} AS total"),
+                    DB::raw("COALESCE(NULLIF(M.document_no, ''), M.invoice_no) AS reference"), 'M.invoice_no as document'])
+                ->map(function ($r) use ($item) {
+                    $qty = (float) $r->q * \App\Services\InventoryCosting::factor($item, $r->u);
+                    return (object) ['id' => $r->id, 'date' => $r->date, 'qty' => $qty, 'price' => $qty ? round((float) $r->total / $qty, 4) : 0,
+                        'total' => (float) $r->total, 'reference' => $r->reference, 'source' => 'Purchases', 'document' => $r->document];
+                });
+            $rows = $rows->concat($buys)->sortBy('date')->values();
         } elseif ($d['type'] === 'sold') {
             $rows = $this->sales($by, $item)->whereBetween('L.transaction_date', [$start, $end])->orderBy('L.transaction_date')
                 ->get(['L.id', 'L.transaction_date as date', 'L.quantity as qty', 'L.unit_price as price', 'L.amount as total', 'L.invoice_no as reference']);

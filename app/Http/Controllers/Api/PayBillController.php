@@ -75,7 +75,9 @@ class PayBillController extends SalesController
 
     private function paid(string $invoiceNo): float
     {
-        return round((float) DB::table(self::PD)->where('ap_invoice_no', $invoiceNo)->sum('amount'), 2);
+        // + supplier Debit Memos (returns / deductions) on this bill – Banking → Debit Memo
+        $memo = class_exists(MemoController::class) ? MemoController::lessOn($invoiceNo) : 0.0;
+        return round((float) DB::table(self::PD)->where('ap_invoice_no', $invoiceNo)->sum('amount') + $memo, 2);
     }
 
     private function isLocked(?int $caid, array $months): bool

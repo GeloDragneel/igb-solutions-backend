@@ -58,6 +58,7 @@ use App\Http\Controllers\Api\CourierController;
 use App\Http\Controllers\Api\TransactionImageController;
 use App\Http\Controllers\Api\ClassificationCheckController;
 use App\Http\Controllers\Api\ReceiptReaderController;
+use App\Http\Controllers\Api\MemoController;
 use Illuminate\Support\Facades\Route;
 
 Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
@@ -937,6 +938,15 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/receipt-reader/health', [ReceiptReaderController::class, 'health']);
     Route::post('/receipt-reader/read',  [ReceiptReaderController::class, 'read']);
     Route::post('/receipt-reader/learn', [ReceiptReaderController::class, 'learn']);
+
+    Route::get('/banking/memos', [MemoController::class, 'memoIndex']);
+    Route::get('/banking/memos/lookups', [MemoController::class, 'memoLookups']);
+    Route::get('/banking/memos/invoices', [MemoController::class, 'memoInvoices']);
+    Route::get('/banking/memos/invoice-lines', [MemoController::class, 'memoInvoiceLines']);
+    Route::post('/banking/memos', [MemoController::class, 'memoStore']);
+    Route::get('/banking/memos/{no}', [MemoController::class, 'memoShow']);
+    Route::get('/banking/memos/{no}/journal', [MemoController::class, 'memoJournal']);
+    Route::post('/banking/memos/{no}/void', [MemoController::class, 'memoVoid']);
 
     require __DIR__ . '/api_messenger.php';
 });

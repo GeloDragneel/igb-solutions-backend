@@ -59,6 +59,7 @@ use App\Http\Controllers\Api\TransactionImageController;
 use App\Http\Controllers\Api\ClassificationCheckController;
 use App\Http\Controllers\Api\ReceiptReaderController;
 use App\Http\Controllers\Api\MemoController;
+use App\Http\Controllers\Api\TransactionLogController;
 use Illuminate\Support\Facades\Route;
 
 Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
@@ -73,7 +74,7 @@ Route::get('/auth/signup/{token}', [SocialAuthController::class, 'signupInfo'])
 Route::post('/auth/signup', [SocialAuthController::class, 'signup'])
 ->middleware('throttle:5,1');
 
-Route::middleware('auth:sanctum')->group(function () {
+Route::middleware(['auth:sanctum', 'txlog'])->group(function () {
 
     Route::get('/auth/social', [SocialAuthController::class, 'linked']);
     Route::get('/auth/{provider}/link-url', [SocialAuthController::class, 'linkUrl'])->where('provider', 'google|facebook');
@@ -122,6 +123,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/purchases/document-override', [PurchaseController::class, 'documentOverride']);
     Route::get('/expenses/document-check', [ExpenseController::class, 'documentCheck']);
     Route::post('/expenses/document-override', [ExpenseController::class, 'documentOverride']);
+    Route::post('/purchases/{id}/void', [PurchaseController::class, 'apVoid'])->whereNumber('id');
+    Route::post('/expenses/{id}/void', [ExpenseController::class, 'apVoid'])->whereNumber('id');
 
     Route::get('/accounts', [ChartOfAccountController::class, 'listAccounts']);
     Route::post('/accounts', [ChartOfAccountController::class, 'storeAccount']);
@@ -948,6 +951,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/banking/memos/{no}', [MemoController::class, 'memoShow']);
     Route::get('/banking/memos/{no}/journal', [MemoController::class, 'memoJournal']);
     Route::post('/banking/memos/{no}/void', [MemoController::class, 'memoVoid']);
+
+    Route::get('/transaction-logs', [TransactionLogController::class, 'logIndex']);
+    Route::get('/transaction-logs/{id}', [TransactionLogController::class, 'logShow'])->whereNumber('id');
 
     require __DIR__ . '/api_messenger.php';
 });

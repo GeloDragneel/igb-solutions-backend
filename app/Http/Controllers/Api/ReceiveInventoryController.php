@@ -962,7 +962,7 @@ class ReceiveInventoryController extends SalesController
        A sales-type invoice saved to t_sales_invoice_master / _detail with trans_type = 'adjustment'.
        Same field names as the Sales API, so the page is the Sales invoice page.
        Lists (customers, items, accounts, ATC …) come from GET /sales/lookups.
-       ===================================================================== */
+    ===================================================================== */
     const AM = 't_sales_invoice_master';
     const AD = 't_sales_invoice_detail';
     const ADJ = 'adjustment';
@@ -1221,7 +1221,7 @@ class ReceiveInventoryController extends SalesController
 
     /* =====================================================================
        INTERNAL TRANSFER TAB (old Inventory_And_Services/Internal_Transfer.php)
-       ===================================================================== */
+    ===================================================================== */
 
     /* GET /api/inventory/transfers */
     public function itIndex(Request $request)

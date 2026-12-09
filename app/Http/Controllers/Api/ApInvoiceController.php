@@ -1068,6 +1068,29 @@ abstract class ApInvoiceController extends SalesController
         return response()->json(['message' => "{$inv->invoice_no} posted"]);
     }
 
+    /* POST /api/{module}/{id}/void   VOID right away (no ticket): stock goes back out, the invoice and its lines become VOID */
+    public function apVoid(Request $request, int $id)
+    {
+        $inv = $this->apFind($this->addedByFor($request), 'id', $id);
+        if (!$inv) return response()->json(['message' => 'Invoice not found.'], 404);
+        if ((int) $inv->invoice_status_id === 5) return response()->json(['message' => 'This invoice is already VOID.'], 422);
+        if ($this->apLocked($this->caidFor($request), [$inv->declared_month])) return response()->json(['message' => 'Declared Month is disabled'], 422);
+
+        // paid bills: the payment has to be removed first (Banking → Payment), so the books stay right
+        $paid = Schema::hasTable('t_pvoucher_detail')
+            ? (float) DB::table('t_pvoucher_detail')->where('ap_invoice_no', $inv->invoice_no)->sum('amount') : 0.0;
+        if ($paid > 0) {
+            return response()->json(['message' => 'This invoice has payments (' . number_format($paid, 2) . '). Remove them in Banking → Payment first.'], 422);
+        }
+
+        DB::transaction(function () use ($inv) {
+            if ($this->apRecord($inv) !== 'invalid') $this->apStockMove($inv->invoice_no, -1);   // the stock it brought in goes back out
+            DB::table(self::M)->where('id', $inv->id)->update($this->apOnly(self::M, ['invoice_status_id' => 5, 'updated_at' => now()]));
+            DB::table(self::D)->where('invoice_no', $inv->invoice_no)->update($this->apOnly(self::D, ['invoice_status_id' => 5, 'updated_at' => now()]));
+        });
+        return response()->json(['message' => "{$inv->invoice_no} voided"]);
+    }
+
     /* POST /api/{module}/override   supervisor moves records to another declared month */
     public function apOverride(Request $request)
     {

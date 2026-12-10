@@ -11,19 +11,18 @@ use Illuminate\Support\Facades\Schema;
  *   GET /api/transaction-logs?from=2026-12-01&to=2026-12-31&q=&module=&action=&user_type=
  *   GET /api/transaction-logs/{id}
  * Only the logs of the client account in use.
- */
+*/
 class TransactionLogController extends SalesController
 {
     const T = 't_transaction_logs';
 
-    public function logIndex(Request $request)
-    {
+    public function logIndex(Request $request){
         $d = $request->validate([
-            'from'      => ['required', 'date'],
-            'to'        => ['required', 'date'],
-            'q'         => ['nullable', 'string', 'max:100'],
-            'module'    => ['nullable', 'string', 'max:40'],
-            'action'    => ['nullable', 'string', 'max:20'],
+            'from' => ['required', 'date'],
+            'to' => ['required', 'date'],
+            'q' => ['nullable', 'string', 'max:100'],
+            'module' => ['nullable', 'string', 'max:40'],
+            'action' => ['nullable', 'string', 'max:20'],
             'user_type' => ['nullable', 'string', 'max:20'],
         ]);
         $by = (int) $this->addedByFor($request);
@@ -57,8 +56,7 @@ class TransactionLogController extends SalesController
         ]);
     }
 
-    public function logShow(Request $request, int $id)
-    {
+    public function logShow(Request $request, int $id){
         $by = (int) $this->addedByFor($request);
         $r = DB::table(self::T)->where('id', $id)->where('added_by', $by)->first();
         if (!$r) return response()->json(['message' => 'Log not found.'], 404);

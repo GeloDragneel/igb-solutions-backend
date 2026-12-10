@@ -234,8 +234,9 @@ class InventoryReportController extends SalesController
             $lastCost = (float) ($it->last_unit_cost ?: $it->price ?: 0);
             $open = null;
             $rows = [];
-            $remQty = fn () => array_sum(array_map(fn ($l) => $l[0], $layers));
-            $remVal = fn () => array_sum(array_map(fn ($l) => $l[0] * $l[1], $layers));
+            // by reference: an arrow fn (fn () =>) would keep the EMPTY $layers from here → remaining always 0
+            $remQty = function () use (&$layers) { return array_sum(array_map(fn ($l) => $l[0], $layers)); };
+            $remVal = function () use (&$layers) { return array_sum(array_map(fn ($l) => $l[0] * $l[1], $layers)); };
             // take $q out FIFO → cost; past the last layer: at the last cost (stock goes negative)
             $take = function (float $q) use (&$layers, &$lastCost): float {
                 $cost = 0.0;

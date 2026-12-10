@@ -485,7 +485,7 @@ class ReceiveInventoryController extends SalesController
     /** +1 adds the GRN quantities to the PO lines and item stock, −1 takes them back */
     private function applyStock(string $grnNo, int $sign): void
     {
-        $lines = DB::table(self::D)->where('grn_no', $grnNo)->get(['item_id', 'qty', 'po_id', 'po_number']);
+        $lines = DB::table(self::D)->where('grn_no', $grnNo)->get(['item_id', 'unit_type_id', 'qty', 'po_id', 'po_number']);
         $hasStock = $this->hasCol('m_items', 'inventory_qty');
 
         foreach ($lines as $l) {
@@ -494,8 +494,10 @@ class ReceiveInventoryController extends SalesController
                     ->update(['receive_qty' => DB::raw('GREATEST(0, receive_qty + ' . ($sign * (float) $l->qty) . ')')]);
             }
             if ($hasStock && $l->item_id) {
+                // stock is kept in base units: 1 BOX of 12 = 12 (the PO line above stays in its own unit)
+                $base = (float) $l->qty * \App\Services\InventoryCosting::factor((int) $l->item_id, $l->unit_type_id);
                 DB::table('m_items')->where('id', $l->item_id)
-                    ->update(['inventory_qty' => DB::raw('COALESCE(inventory_qty, 0) + ' . ($sign * (float) $l->qty))]);
+                    ->update(['inventory_qty' => DB::raw('COALESCE(inventory_qty, 0) + ' . ($sign * $base))]);
             }
         }
 
@@ -962,7 +964,7 @@ class ReceiveInventoryController extends SalesController
        A sales-type invoice saved to t_sales_invoice_master / _detail with trans_type = 'adjustment'.
        Same field names as the Sales API, so the page is the Sales invoice page.
        Lists (customers, items, accounts, ATC …) come from GET /sales/lookups.
-    ===================================================================== */
+       ===================================================================== */
     const AM = 't_sales_invoice_master';
     const AD = 't_sales_invoice_detail';
     const ADJ = 'adjustment';
@@ -1221,7 +1223,7 @@ class ReceiveInventoryController extends SalesController
 
     /* =====================================================================
        INTERNAL TRANSFER TAB (old Inventory_And_Services/Internal_Transfer.php)
-    ===================================================================== */
+       ===================================================================== */
 
     /* GET /api/inventory/transfers */
     public function itIndex(Request $request)

@@ -13,7 +13,7 @@ use Illuminate\Support\Facades\Schema;
  *   SPECIFIC  – the item's own cost (m_items.last_unit_cost): there is no lot / serial link to a receipt to pick from
  *
  * Stock in  : beginning balance (t_beg_balance_product, earliest one per item)
- *             + Receive Inventory (t_grn_detail, not void)
+ *             + Receive Inventory (t_grn_detail, not void) – cost net of VAT (VATable), full amount for exempt / non-VAT / zero-rated
  *             + direct buys: Purchases bill lines (t_purchase_expense_detail, trans_type Purchases, posted / for payment,
  *               not void) whose account is NOT a 2xxxx payable (a line on AP pays goods already received → not stock again)
  * Stock out : posted sales lines (t_sales_invoice_detail, not void)
@@ -141,8 +141,15 @@ class InventoryCosting
             if (in_array('grn_status_id', self::cols('t_grn_detail'), true)) $q->where(fn ($w) => $w->whereNull('X.grn_status_id')->orWhere('X.grn_status_id', '<>', 5));
             if (in_array('invoice_status_id', self::cols('t_grn_master'), true)) $q->where('G.invoice_status_id', '<>', 5);
             $total = in_array('total', self::cols('t_grn_detail'), true) ? 'COALESCE(X.total,0)' : self::amountSql('t_grn_detail', 'X');
-            foreach ($q->selectRaw("X.item_id, G.grn_date AS d, X.{$gq} AS q, {$total} AS amt")->get() as $r) {
-                $qty = (float) $r->q;
+            // cost net of VAT (VATable) · full amount for VAT-exempt / non-VAT / zero-rated; old lines without the split keep their total
+            $split = array_values(array_intersect(['net_of_vat', 'vat_exempt', 'non_vat', 'zero_rated'], self::cols('t_grn_detail')));
+            if (in_array('net_of_vat', $split, true)) {
+                $sum = implode('+', array_map(fn ($c) => "COALESCE(X.{$c},0)", $split));
+                $total = "CASE WHEN ({$sum}) > 0 THEN ({$sum}) ELSE {$total} END";
+            }
+            $unit = in_array('unit_type_id', self::cols('t_grn_detail'), true) ? 'X.unit_type_id' : 'NULL';
+            foreach ($q->selectRaw("X.item_id, G.grn_date AS d, X.{$gq} AS q, {$unit} AS u, {$total} AS amt")->get() as $r) {
+                $qty = (float) $r->q * self::factor((int) $r->item_id, $r->u);          // base units (1 BOX of 12 = 12)
                 if ($qty > 0) $events[] = [(int) $r->item_id, substr((string) $r->d, 0, 10), 0, $seq++, $qty, (float) $r->amt / $qty];
             }
         }

@@ -22,7 +22,7 @@ use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
  *
  * Costing = the Inventory Method in Inventory → Settings (FIFO · WAC · Specific Identification), per item, from the first movement (beginning balance + every receipt / sale / adjustment),
  * so the cost of sales and the remaining value are right even when the period starts in the middle of the year.
- *   Received   = Receive Inventory lines (t_grn_detail, receipt not void)        qty × price
+ *   Received   = Receive Inventory lines (t_grn_detail, receipt not void)        cost net of VAT (VATable) · gross (VAT-exempt / non-VAT / zero-rated)
  *            + Purchases lines (direct buy, no PO: not void, posted / billing, account not 2xxxx)   net of VAT
  *   Sold       = Sales invoice lines (t_sales_invoice_detail, not void / invalid / adjustment)
  *   Adjustment = t_inventory_adjustment (+ adds a layer at the last cost, − takes FIFO)
@@ -167,10 +167,16 @@ class InventoryReportController extends SalesController
         foreach (DB::table('t_grn_detail as L')->join('t_grn_master as M', 'M.grn_no', '=', 'L.grn_no')
             ->where('L.receive_by', $by)->whereIn('L.item_id', $itemIds)
             ->where('M.invoice_status_id', '<>', self::VOID)->where('L.grn_date', '<=', $to)
-            ->get(['L.id', 'L.item_id', 'L.grn_date', 'L.qty', 'L.price', 'L.grn_no']) as $r) {
+            ->get(['L.id', 'L.item_id', 'L.unit_type_id', 'L.grn_date', 'L.qty', 'L.price', 'L.grn_no',
+                // creditable input VAT is not cost: net of VAT for VATable, the full amount for exempt / non-VAT / zero-rated
+                DB::raw('(COALESCE(L.net_of_vat,0)+COALESCE(L.vat_exempt,0)+COALESCE(L.non_vat,0)+COALESCE(L.zero_rated,0)) AS amt'),
+                DB::raw('(COALESCE(L.qty,0)*COALESCE(L.price,0)-COALESCE(L.discount_amount,0)) AS gross')]) as $r) {
             if (!(float) $r->qty) continue;
+            $amt = (float) $r->amt > 0 ? (float) $r->amt : (float) $r->gross;          // old receipts without the VAT split → qty × price
+            $qty = (float) $r->qty * \App\Services\InventoryCosting::factor((int) $r->item_id, $r->unit_type_id);   // base units (1 BOX of 12 = 12)
+            if ($qty <= 0) continue;
             $moves[] = ['t' => 'in', 'o' => 1, 'item' => (int) $r->item_id, 'date' => substr((string) $r->grn_date, 0, 10), 'id' => (int) $r->id,
-                'qty' => (float) $r->qty, 'cost' => (float) $r->price, 'ref' => (string) $r->grn_no];
+                'qty' => $qty, 'cost' => $amt / $qty, 'ref' => (string) $r->grn_no];
         }
 
         // purchases (direct buy, no PO): stock in at its cost (net of VAT) – qty in base units

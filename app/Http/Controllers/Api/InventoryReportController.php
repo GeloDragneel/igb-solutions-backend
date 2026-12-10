@@ -20,7 +20,7 @@ use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
  *   cogs           Cost of Goods Sold Journal
  *   adjustment     Inventory Adjustment Journal
  *
- * Costing = FIFO per item, from the first movement (beginning balance + every receipt / sale / adjustment),
+ * Costing = the Inventory Method in Inventory → Settings (FIFO · WAC · Specific Identification), per item, from the first movement (beginning balance + every receipt / sale / adjustment),
  * so the cost of sales and the remaining value are right even when the period starts in the middle of the year.
  *   Received   = Receive Inventory lines (t_grn_detail, receipt not void)        qty × price
  *            + Purchases lines (direct buy, no PO: not void, posted / billing, account not 2xxxx)   net of VAT
@@ -43,6 +43,7 @@ class InventoryReportController extends SalesController
     ];
 
     private static array $cols = [];
+    private string $method = 'FIFO';                 // Inventory → Settings → Inventory Method (FIFO / WAC / SPECIFIC)
 
     private function colsOf(string $t): array
     {
@@ -64,9 +65,11 @@ class InventoryReportController extends SalesController
         [$from, $to] = $this->invPeriod($request);
         $by = $this->addedByFor($request);
         if (!$by) return response()->json(['title' => self::REPORTS[$report]['title'], 'items' => [], 'sheets' => []]);
+        $this->method = \App\Services\InventoryCosting::method($this->caidFor($request));
 
         return response()->json([
             'title'  => self::REPORTS[$report]['title'],
+            'method' => $this->method,
             'from'   => $from,
             'to'     => $to,
             // every inventory item (for the Item filter)
@@ -80,6 +83,7 @@ class InventoryReportController extends SalesController
         abort_unless(isset(self::REPORTS[$report]), 404, 'Report not found.');
         [$from, $to] = $this->invPeriod($request);
         $by = (int) $this->addedByFor($request);
+        $this->method = \App\Services\InventoryCosting::method($this->caidFor($request));
         $sheets = $by ? $this->invSheets($by, $report, $from, $to, $this->invItemFilter($request)) : [];
 
         $ss = new Spreadsheet();
@@ -266,6 +270,29 @@ class InventoryReportController extends SalesController
                 if ($q > 0.0000001) $layers[] = [$q, $c];
             };
 
+            // WAC: one running average · SPECIFIC: the item's own cost (m_items.last_unit_cost) – same as InventoryCosting
+            if ($this->method !== 'FIFO') {
+                $qty = 0.0;
+                $val = 0.0;
+                $own = (float) ($it->last_unit_cost ?: $it->price ?: 0);
+                $wac = $this->method === 'WAC';
+                $avg = function () use (&$qty, &$val, &$lastCost) { return $qty > 0.0000001 ? $val / $qty : $lastCost; };
+                $remQty = function () use (&$qty) { return $qty; };
+                $remVal = function () use (&$qty, &$val, $wac, $own) { return $wac ? $val : $qty * $own; };
+                $add = function (float $q, float $c) use (&$qty, &$val, &$lastCost) {
+                    $lastCost = $c ?: $lastCost;
+                    $qty += $q;
+                    $val += $q * $c;
+                };
+                $take = function (float $q) use (&$qty, &$val, $wac, $own, $avg): float {
+                    $cost = $q * ($wac ? $avg() : $own);
+                    $qty -= $q;
+                    $val -= $cost;
+                    if (abs($qty) < 0.0000001) { $qty = 0.0; $val = 0.0; }
+                    return $cost;
+                };
+            }
+
             foreach ($moves[$id] ?? [] as $m) {
                 if ($open === null && $m['date'] >= $from) $open = [$remQty(), $remVal()];
                 $in = $m['date'] >= $from;
@@ -276,7 +303,7 @@ class InventoryReportController extends SalesController
                     $add($m['qty'], $c);
                     $row += ['cost' => $c, 'value' => $m['qty'] * $c];
                 } elseif ($m['t'] === 'adj') {
-                    if ($m['qty'] > 0) { $c = $lastCost; $add($m['qty'], $c); $row += ['cost' => $c, 'value' => $m['qty'] * $c]; }
+                    if ($m['qty'] > 0) { $c = $this->method === 'WAC' && isset($avg) ? $avg() : $lastCost; $add($m['qty'], $c); $row += ['cost' => $c, 'value' => $m['qty'] * $c]; }
                     else { $v = $take(-$m['qty']); $row += ['cost' => $v / max(0.0000001, -$m['qty']), 'value' => -$v]; }
                 } else {
                     $v = $take($m['qty']);

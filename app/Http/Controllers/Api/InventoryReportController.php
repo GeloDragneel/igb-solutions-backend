@@ -15,7 +15,7 @@ use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
 
 /**
  * Other Reports → Inventory
- *   costing        Item Costing Report        (3 sheets: Cost Price / Sales Price / Margin Price)
+ *   costing        Item Costing Report (3 sheets: Cost Price / Sales Price / Margin Price)
  *   profitability  Inventory Profitability Report
  *   cogs           Cost of Goods Sold Journal
  *   adjustment     Inventory Adjustment Journal
@@ -30,7 +30,7 @@ use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
  *
  * GET /api/reports/inventory/{report}?from=2026-01-01&to=2026-12-31        → { title, items, sheets: [{ name, columns, rows }] }
  *     from / to: a date (2026-01-15) or a month (2026-01 → 1st … last day)      items=12,15 → only those items (blank = all)
- * GET /api/reports/inventory/{report}/excel?from=…&to=…                    → .xlsx (same layout as the old reports)
+ * GET /api/reports/inventory/{report}/excel?from=…&to=… → .xlsx (same layout as the old reports)
  */
 class InventoryReportController extends SalesController
 {
@@ -43,7 +43,7 @@ class InventoryReportController extends SalesController
     ];
 
     private static array $cols = [];
-    private string $method = 'FIFO';                 // Inventory → Settings → Inventory Method (FIFO / WAC / SPECIFIC)
+    private string $method = 'FIFO'; // Inventory → Settings → Inventory Method (FIFO / WAC / SPECIFIC)
 
     private function colsOf(string $t): array
     {
@@ -122,7 +122,7 @@ class InventoryReportController extends SalesController
 
     /* =====================================================================
        FIFO engine: every movement of every inventory item, up to "to"
-       ===================================================================== */
+    ===================================================================== */
     private array $itemsCache = [];
     private function invItems(int $by)
     {
@@ -231,7 +231,7 @@ class InventoryReportController extends SalesController
      * Runs FIFO for every item; returns per item:
      *   open  = [qty, value] before "from"
      *   rows  = movements inside the period, each with cost (FIFO), remaining qty / value after it
-     */
+    */
     private function invFifo(int $by, string $from, string $to, array $only = []): array
     {
         $items = $this->invItems($by);
@@ -320,7 +320,7 @@ class InventoryReportController extends SalesController
                 if ($in) $rows[] = $row;
             }
             $open ??= [$remQty(), $remVal()];
-            if (!$rows && abs($open[0]) < 0.0000001) continue;           // nothing to show for this item
+            if (!$rows && abs($open[0]) < 0.0000001) continue; // nothing to show for this item
             $out[$id] = ['item' => $it, 'open' => $open, 'rows' => $rows];
         }
         return $out;
@@ -330,7 +330,7 @@ class InventoryReportController extends SalesController
        Sheets (screen and Excel use the same data)
        columns: [key, label, type: text|date|num|pct]
        rows:    ['kind' => group|line|total, 'cells' => [key => value]]
-       ===================================================================== */
+    ===================================================================== */
     private function invSheets(int $by, string $report, string $from, string $to, array $only = []): array
     {
         $fifo = $this->invFifo($by, $from, $to, $only);

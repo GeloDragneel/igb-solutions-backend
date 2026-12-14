@@ -286,6 +286,10 @@ Route::middleware(['auth:sanctum', 'txlog'])->group(function () {
     Route::get('/purchase-orders/{poNumber}/logs', [PurchaseOrderController::class, 'poLogs']);
     Route::put('/purchase-orders/{id}', [PurchaseOrderController::class, 'poUpdate']);
 
+    Route::get('/purchase-orders/terms', [PurchaseOrderController::class, 'poTerms']);
+    Route::post('/purchase-orders/terms/{kind}', [PurchaseOrderController::class, 'poTermAdd'])
+        ->whereIn('kind', ['payment_terms', 'shipping_terms', 'ship_to', 'delivery_methods']);
+
     Route::get('/importation', [ImportationController::class, 'trIndex']);
     Route::post('/importation', [ImportationController::class, 'trStore']);
     Route::get('/importation/lookups', [ImportationController::class, 'trLookups']);

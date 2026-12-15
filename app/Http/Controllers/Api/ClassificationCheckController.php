@@ -74,6 +74,26 @@ class ClassificationCheckController extends SalesController
         ];
     }
 
+    /**
+     * the client's classification: Settings → Classification & Compliance saves m_client.msme_class (nano / micro / …);
+     * that one wins (matched to m_classification by name) · else the old classification_id
+     */
+    private function ccClassId($brackets, ?object $client): ?int
+    {
+        if (!$client) return null;
+        $msme = strtolower(trim((string) ($client->msme_class ?? '')));
+        if ($msme !== '') {
+            $hit = $brackets->first(fn ($b) => str_starts_with(strtolower(trim((string) $b['name'])), $msme));
+            if ($hit) return $hit['id'];
+        }
+        return $client->classification_id ? (int) $client->classification_id : null;
+    }
+
+    private function ccClientCols(): array
+    {
+        return Schema::hasColumn('m_client', 'msme_class') ? ['client_num', 'classification_id', 'msme_class'] : ['client_num', 'classification_id'];
+    }
+
     /** client_num of the signed-in client (or the client a staff has selected) */
     private function ccClientNum(Request $request): ?string
     {
@@ -89,10 +109,11 @@ class ClassificationCheckController extends SalesController
         $num = $this->ccClientNum($request);
         if (!$num) return response()->json(['exceeds' => false, 'missing' => false]);
         $year = now('Asia/Manila')->format('Y');
-        $classId = DB::table('m_client')->where('client_num', $num)->value('classification_id');
+        $brackets = $this->ccBrackets();
+        $classId = $this->ccClassId($brackets, DB::table('m_client')->where('client_num', $num)->first($this->ccClientCols()));
         $sales = $this->ccSales($year, $num)[$num] ?? 0.0;
 
-        return response()->json($this->ccResult($this->ccBrackets(), $classId ? (int) $classId : null, $sales, $year) + [
+        return response()->json($this->ccResult($brackets, $classId, $sales, $year) + [
             'client_num' => $num,
             'force'      => $request->user() instanceof UserClient,   // the owner must update · staff only see the warning
         ]);
@@ -111,7 +132,12 @@ class ClassificationCheckController extends SalesController
         abort_if($pick['max'] !== null && $sales >= $pick['max'], 422,
             "Your {$year} sales (₱" . number_format($sales, 2) . ") are already above {$pick['name']}. Pick a higher classification.");
 
-        DB::table('m_client')->where('client_num', $num)->update(['classification_id' => $pick['id'], 'updated_at' => now()]);
+        $upd = ['classification_id' => $pick['id'], 'updated_at' => now()];
+        // keep Settings → Classification in step (nano / micro / small / medium / large)
+        if (Schema::hasColumn('m_client', 'msme_class') && preg_match('/^(nano|micro|small|medium|large)/i', trim((string) $pick['name']), $m)) {
+            $upd['msme_class'] = strtolower($m[1]);
+        }
+        DB::table('m_client')->where('client_num', $num)->update($upd);
         return response()->json(['ok' => true, 'message' => "Classification updated to {$pick['name']}."]);
     }
 
@@ -137,8 +163,8 @@ class ClassificationCheckController extends SalesController
         $brackets = $this->ccBrackets();
         $sales = $this->ccSales($year);
         $out = [];
-        foreach (DB::table('m_client')->get(['client_num', 'classification_id']) as $c) {
-            $r = $this->ccResult($brackets, $c->classification_id ? (int) $c->classification_id : null, $sales[$c->client_num] ?? 0.0, $year);
+        foreach (DB::table('m_client')->get($this->ccClientCols()) as $c) {
+            $r = $this->ccResult($brackets, $this->ccClassId($brackets, $c), $sales[$c->client_num] ?? 0.0, $year);
             if ($r['exceeds'] || $r['missing']) {
                 $out[$c->client_num] = ['sales' => $r['sales'], 'current' => $r['current']['name'] ?? null,
                     'suggested' => $r['suggested']['name'] ?? null, 'exceeds' => $r['exceeds'], 'missing' => $r['missing']];

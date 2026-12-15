@@ -404,6 +404,56 @@ class ReportController extends SalesController
             if ($total > 0) $push(1, $l->id, $date, $doc, $l->account_code, $l->vendor_id, $acct($l->added_by, $l->account_code), $total, 0);
         }
 
+        /* ---------- Receive Inventory (PO → GRN): Dr Inventory · Dr Input Tax · Cr Accounts Payable (same as the General Ledger) ---------- */
+        $grnVoid = Schema::hasColumn('t_grn_master', 'grn_status_id') ? 'grn_status_id' : 'invoice_status_id';
+        $grnMasters = GRNMaster::whereIn('receive_by', $ids)
+            ->where($grnVoid, '<>', 5)
+            ->where(fn($q) => $byDate($q, 'grn_date'))
+            ->get(['id', 'receive_by', 'grn_no', 'ref_data', 'vendor_id', 'grn_date', 'declared_month', 'created_at', 'grand_total', '2307_it', '2307_vt']);
+        if ($grnMasters->isNotEmpty()) {
+            $grnVendors = VendorCustomer::whereIn('id', $grnMasters->pluck('vendor_id')->filter()->unique())->pluck('name', 'id');
+            $grnAcc = ChartsOfAccount::whereIn('added_by', $grnMasters->pluck('receive_by')->unique())
+                ->get(['added_by', 'account_code', 'account_name'])
+                ->mapWithKeys(fn($a) => [$a->added_by . '|' . $a->account_code => $a->account_name]);
+            $gName = fn($by, $code) => (string) ($grnAcc[$by . '|' . $code] ?? '');
+            $grnLines = GRNDetail::whereIn('grn_no', $grnMasters->pluck('grn_no'))
+                ->get(['id', 'grn_no', 'item_id', 'account_code', 'input_vat', 'net_of_vat', 'vat_exempt', 'non_vat', 'zero_rated']);
+            $vatAcc = Schema::hasColumn('m_items', 'input_vat_account')
+                ? DB::table('m_items')->whereIn('id', $grnLines->pluck('item_id')->filter()->unique())->pluck('input_vat_account', 'id') : collect();
+            $grnRow = function ($m, int $seq, int $id, $code, string $desc, float $dr, float $cr) use (&$rows, $type, $grnVendors) {
+                $rows[] = [
+                    'date' => $type === 'DM' ? (string) $m->declared_month
+                        : substr((string) ($type === 'DR' ? $m->grn_date : $m->created_at), 0, 10),
+                    'invoice_no' => (string) $m->grn_no,
+                    'account_id' => (string) $code,
+                    'tran' => (string) $m->grn_no,
+                    'ref' => (string) $m->grn_no,
+                    'view' => '/view/receive/' . rawurlencode((string) $m->grn_no),   // opens the Receive Inventory
+                    'name' => (string) ($grnVendors[$m->vendor_id] ?? ''),
+                    'description' => $desc,
+                    'debit' => round($dr, 4),
+                    'credit' => round($cr, 4),
+                    '_seq' => $seq,
+                    '_id' => $id,
+                ];
+            };
+            $byNo = $grnMasters->keyBy('grn_no');
+            foreach ($grnLines as $l) {
+                $m = $byNo[$l->grn_no];
+                $cost = (float) $l->net_of_vat + (float) $l->vat_exempt + (float) $l->non_vat + (float) $l->zero_rated;
+                if ($cost > 0) $grnRow($m, 1, $l->id, $l->account_code, $gName($m->receive_by, $l->account_code), $cost, 0);
+                if ((float) $l->input_vat > 0) {
+                    $vc = trim((string) ($vatAcc[$l->item_id] ?? '')) ?: $l->account_code;
+                    $grnRow($m, 1, $l->id, $vc, 'Input Tax', (float) $l->input_vat, 0);
+                }
+            }
+            foreach ($grnMasters as $m) {
+                if ((float) $m->grand_total > 0) $grnRow($m, 2, $m->id, 21100, $gName($m->receive_by, 21100) ?: 'Accounts Payable', 0, (float) $m->grand_total);
+                if ((float) $m->{'2307_it'} > 0) $grnRow($m, 2, $m->id, 21910, 'Withholding Tax - IT', 0, (float) $m->{'2307_it'});
+                if ((float) $m->{'2307_vt'} > 0) $grnRow($m, 2, $m->id, 21910, 'Withholding Tax - VT', 0, (float) $m->{'2307_vt'});
+            }
+        }
+
         usort($rows, fn($a, $b) => [$a['date'], $a['tran'], $a['_seq'], $a['_id']] <=> [$b['date'], $b['tran'], $b['_seq'], $b['_id']]);
         $rows = array_map(function($r) { unset($r['_seq'], $r['_id']); return $r; }, $rows);
 

@@ -4958,6 +4958,51 @@ class ReportController extends SalesController
             $totals['paid'] += $p;
             $rows[] = $row;
         }
+        // --- Payables also from Purchase Orders (same as Banking → Pay Bill's list): PO total − paid on the PO (advances included)
+        //     aged from the PO date
+        if (!$ar && Schema::hasTable('t_porder_master')) {
+            $pcols = $this->vsCols('t_porder_master');
+            $g = DB::table('t_porder_master as P')->whereIn('P.added_by', $ids)
+                ->where(fn ($w) => $w->whereNull('P.po_status_id')->orWhere('P.po_status_id', '<>', $voidId))
+                ->where('P.po_date', '<=', $asOfDate);
+            if ($ft === 'DM') in_array('declared_month', $pcols, true)
+                ? $g->whereBetween('P.declared_month', [$from, $to])
+                : $g->whereBetween(DB::raw("DATE_FORMAT(P.po_date, '%Y-%m')"), [$from, $to]);
+            if ($ft === 'DR') $g->whereBetween('P.po_date', [$from, $to]);
+            if ($ft === 'DE') $g->whereBetween(DB::raw('DATE(P.created_at)'), [$from, $to]);
+            if (!empty($d['party_id'])) $g->where('P.vendor_id', $d['party_id']);
+            $pos = $g->get(['P.id', 'P.po_number', 'P.document_no', 'P.vendor_id', 'P.po_date AS first_date', 'P.grand_total AS received']);
+
+            $poPaid = $pos->isEmpty() ? [] : DB::table('t_pvoucher_detail')->whereIn('ap_invoice_no', $pos->pluck('po_number'))
+                ->where(fn ($w) => $w->whereNull('voucher_date')->orWhere('voucher_date', '<=', $asOfDate))
+                ->groupBy('ap_invoice_no')->selectRaw('ap_invoice_no AS no, SUM(amount) AS t')->pluck('t', 'no')->all();
+            $poNames = DB::table('m_vendor_customer')->whereIn('id', $pos->pluck('vendor_id')->filter()->unique())->pluck('name', 'id');
+
+            foreach ($pos as $po) {
+                $gross = round((float) $po->received, 2);
+                $p = round((float) ($poPaid[$po->po_number] ?? 0), 2);
+                $due = round($gross - $p, 2);
+                if ($due < 0.005) continue;                      // paid in full (or paid ahead)
+                $date = substr((string) $po->first_date, 0, 10);
+                $days = (int) floor(max(0, Carbon::parse($date)->diffInDays($asOf, false)));
+                $row = [
+                    'id' => 'po-' . $po->id, 'party_id' => (int) $po->vendor_id,
+                    'party_name' => trim((string) ($poNames[$po->vendor_id] ?? '')) ?: '—',
+                    'invoice_no' => $po->po_number, 'document_no' => $po->document_no ?: $po->po_number,
+                    'date' => $date, 'days' => $days, 'grand_total' => $gross, 'paid' => $p, 'amount_due' => $due,
+                    'trans_type' => 'PO',
+                ];
+                foreach ($buckets as [$k, , $lo, $hi]) {
+                    $row[$k] = ($days >= $lo && ($hi === null || $days <= $hi)) ? $due : 0.0;
+                    $totals[$k] += $row[$k];
+                }
+                $totals['amount_due'] += $due;
+                $totals['grand_total'] += $gross;
+                $totals['paid'] += $p;
+                $rows[] = $row;
+            }
+        }
+
         usort($rows, fn ($a, $b) => [$a['party_name'], $a['date']] <=> [$b['party_name'], $b['date']]);
 
         // customers / vendors for the filter (everyone with an invoice in this scope)

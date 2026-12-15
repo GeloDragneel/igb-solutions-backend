@@ -454,6 +454,49 @@ class ReportController extends SalesController
             }
         }
 
+        /* ---------- Pay Bill (PV) on Purchases, Purchase Orders and Receive Inventory: Dr Accounts Payable / Advances · Cr Cash/Bank ---------- */
+        $pvQ = DB::table('t_pvoucher_detail as D')->join('t_pvoucher_master as M', 'M.pvoucher_no', '=', 'D.pvoucher_no')
+            ->whereIn('M.added_by', $ids)
+            // Expenses bills are paid in the Cash Disbursement Journal
+            ->whereNotExists(fn($x) => $x->select(DB::raw(1))->from('t_purchase_expense_master as E')
+                ->whereColumn('E.invoice_no', 'D.ap_invoice_no')->whereRaw("LOWER(E.trans_type) = 'expenses'"));
+        if ($type === 'DR') $pvQ->whereBetween('M.pv_date', [$from, $to]);
+        if ($type === 'DM') $pvQ->whereBetween('M.pv_date', ["{$from}-01", date('Y-m-t', strtotime("{$to}-01"))]);
+        if ($type === 'DE') $pvQ->whereDate('M.created_at', $from);
+        $pvs = $pvQ->orderBy('M.id')->get(['D.id', 'M.added_by', 'M.pvoucher_no', 'M.pv_date', 'M.created_at', 'M.vendor_id', 'M.bank',
+            'M.document_no', 'D.acc_code', 'D.amount', 'D.ap_invoice_no']);
+        if ($pvs->isNotEmpty()) {
+            $pvVendors = VendorCustomer::whereIn('id', $pvs->pluck('vendor_id')->filter()->unique())->pluck('name', 'id');
+            $pvAcc = ChartsOfAccount::whereIn('added_by', $pvs->pluck('added_by')->unique())
+                ->get(['added_by', 'account_code', 'account_name'])
+                ->mapWithKeys(fn($a) => [$a->added_by . '|' . $a->account_code => $a->account_name]);
+            $refs = $pvs->pluck('ap_invoice_no')->filter()->unique()->values();
+            $isPo = DB::table('t_porder_master')->whereIn('po_number', $refs)->pluck('po_number')->flip();
+            $isGrn = DB::table('t_grn_master')->whereIn('grn_no', $refs)->pluck('grn_no')->flip();
+            foreach ($pvs as $p) {
+                $ref = (string) $p->ap_invoice_no;
+                $view = isset($isPo[$ref]) ? '/view/purchase-orders/' : (isset($isGrn[$ref]) ? '/view/receive/' : '/view/purchases/');
+                $one = fn($code, string $desc, float $dr, float $cr, int $seq) => [
+                    'date' => $type === 'DM' ? substr((string) $p->pv_date, 0, 7) : substr((string) ($type === 'DR' ? $p->pv_date : $p->created_at), 0, 10),
+                    'invoice_no' => (string) $p->pvoucher_no,
+                    'account_id' => (string) $code,
+                    'tran' => (string) $p->pvoucher_no,
+                    'ref' => (string) $p->pvoucher_no,
+                    'view' => $ref !== '' ? $view . rawurlencode($ref) : null,          // opens the bill / PO / receipt it paid
+                    'name' => (string) ($pvVendors[$p->vendor_id] ?? ''),
+                    'description' => $desc,
+                    'debit' => round($dr, 4),
+                    'credit' => round($cr, 4),
+                    '_seq' => $seq,
+                    '_id' => (int) $p->id,
+                ];
+                $amt = (float) $p->amount;
+                if ($amt <= 0) continue;
+                $rows[] = $one($p->acc_code, trim(($pvAcc[$p->added_by . '|' . $p->acc_code] ?? '') . ($ref !== '' ? " · paid {$ref}" : '')), $amt, 0, 1);
+                $rows[] = $one($p->bank, (string) ($pvAcc[$p->added_by . '|' . $p->bank] ?? 'Cash / Bank'), 0, $amt, 2);
+            }
+        }
+
         usort($rows, fn($a, $b) => [$a['date'], $a['tran'], $a['_seq'], $a['_id']] <=> [$b['date'], $b['tran'], $b['_seq'], $b['_id']]);
         $rows = array_map(function($r) { unset($r['_seq'], $r['_id']); return $r; }, $rows);
 

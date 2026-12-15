@@ -2062,17 +2062,25 @@ class ReportController extends SalesController
         $line('total', 'TOTAL SALES', $totalSales);
 
         // COST OF SALES
-        $begInv   = $fromPluck($beg);
         $cogsAcc  = $mergeAcc($byAccount($grn, $not6), $byAccount($apP, $not6));
         $purch    = $sumMap($cogsAcc);
-        $ending   = $zero;   // old formula always ends at 0 (no ending count yet)
+        // Merchandise Inventory = value of the stock on hand by the Inventory Method (same as Item Costing → Remain Value
+        // and the Income Tax Summary): Ending = at month end · Beginning = the month before's Ending
+        $caidInv = $client->id ?? null;
+        $begInv = $ending = [];
+        $run = InventoryCosting::value($ids, $caidInv, "{$months[0]}-00");
+        foreach ($months as $m) {
+            $begInv[$m] = round($run, 2);
+            $run = InventoryCosting::value($ids, $caidInv, "{$m}-31");
+            $ending[$m] = round($run, 2);
+        }
         $tcogs    = $minus($plus($begInv, $purch), $ending);
 
         $line('head', 'COST OF SALES');
         $line('row', 'Merchandise Inventory, Beginning', $begInv);
         $accounts($cogsAcc, 'COGS');
-        $line('total', 'Total cost of goods available for sale', $purch);
-        $line('row', 'Merchandise Inventory, Ending', $ending);
+        $line('total', 'Total cost of goods available for sale', $plus($begInv, $purch));
+        $line('row', 'Less: Merchandise Inventory, Ending', $ending);
         $line('total', 'TOTAL COST OF GOODS SOLD', $tcogs);
         $line('blank', '');
 
@@ -2093,8 +2101,42 @@ class ReportController extends SalesController
         $accounts($expAcc, 'EXP');
         $line('total', 'TOTAL EXPENSES', $totalExp);
         $line('total', 'INCOME SUBJECT TO INCOME TAX', $minus($gross, $totalExp));
+        $line('blank', '');
 
-        // 2550-M / 2550-Q – VAT
+        // NET INCOME (replaces the 2550-M/2550-Q and 0619-E/1601-EQ sections)
+        //   Income Tax Expense = same formula as BIR & Tax → Income Tax Summary:
+        //     individual: graduated brackets → (income − bracket min) × rate + base tax · corporation: 20%
+        //   each month column = tax on that month's income · Total = tax on the whole period (brackets are not additive)
+        $beforeTax = $minus($gross, $totalExp);
+        $brackets = Schema::hasTable('m_tax_brackets')
+            ? DB::table('m_tax_brackets')->orderBy('bracket_min')->get()->map(fn ($b) => [
+                'min' => (float) $b->bracket_min, 'max' => ($b->bracket_max === null || (float) $b->bracket_max <= (float) $b->bracket_min) ? null : (float) $b->bracket_max,
+                'base' => (float) $b->base_tax, 'rate' => (float) $b->rate,
+            ])->values()->all()
+            : self::ITS_BRACKETS;
+        $corporate = $this->itsCorporate($client);
+        $taxOf = function (float $t) use ($brackets, $corporate): float {
+            if ($t <= 0) return 0.0;                                      // no tax on a loss
+            if ($corporate) return round($t * 0.20, 2);
+            $hit = null;
+            foreach ($brackets as $b) if ($t >= $b['min'] && ($b['max'] === null || $t < $b['max'])) { $hit = $b; break; }
+            if (!$hit && $brackets) { $top = end($brackets); if ($t >= $top['min']) $hit = $top; }
+            return $hit ? round(($t - $hit['min']) * $hit['rate'] + $hit['base'], 2) : 0.0;
+        };
+        $taxVals = [];
+        foreach ($months as $m) $taxVals[$m] = $taxOf((float) ($beforeTax[$m] ?? 0));
+        $totalBefore = round(array_sum($beforeTax), 2);
+        $totalTax = $taxOf($totalBefore);
+
+        $line('total', 'Net Income Before Tax', $beforeTax);
+        $lines[] = ['kind' => 'row', 'label' => 'Less: Income Tax Expense' . ($corporate ? ' (20% corporate)' : ''), 'code' => null,
+            'values' => $taxVals, 'total' => $totalTax, 'drill' => null];
+        $afterVals = [];
+        foreach ($months as $m) $afterVals[$m] = round(($beforeTax[$m] ?? 0) - $taxVals[$m], 2);
+        $lines[] = ['kind' => 'total', 'label' => 'Net Income After Tax', 'code' => null,
+            'values' => $afterVals, 'total' => round($totalBefore - $totalTax, 2), 'drill' => null];
+
+        /* 2550-M / 2550-Q and 0619-E / 1601-EQ – removed from the Annual Summary (VAT Summary / BIR 2307 have them)
         $outVat  = $monthly($sales, 'vat');
         $inVatP  = $plus($monthly($grn, 'vat'), $monthly($apP, 'vat'));
         $inVatE  = $monthly($apE, 'vat');
@@ -2105,14 +2147,13 @@ class ReportController extends SalesController
         $line('row', 'Input VAT (Expenses)', $inVatE, ['type' => 'INPUT_E']);
         $line('total', 'Total Input VAT', $inVat);
         $line('total', 'Payable / (Excess)', $minus($outVat, $inVat));
-
-        // 0619-E / 1601-EQ – EWT
         $ewtP = $plus($fromPluck($ewtGrn), $fromPluck($ewtAp('purchases')));
         $ewtE = $fromPluck($ewtAp('expenses'));
         $line('head', '0619-E/1601-EQ');
         $line('row', 'EWT (Purchases)', $ewtP, ['type' => 'EWT_P']);
         $line('row', 'EWT (Expenses)', $ewtE, ['type' => 'EWT_E']);
         $line('total', 'Total EWT', $plus($ewtP, $ewtE));
+        */
 
         return response()->json([
             'company'  => $this->companyHeader($client),

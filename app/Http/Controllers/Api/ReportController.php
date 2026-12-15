@@ -1044,6 +1044,34 @@ class ReportController extends SalesController
             }
         }
       
+        /* ================= PAY BILL (PV) – payments of bills / POs: Dr payable (or advance) · Cr cash / bank ================= */
+        // goes with the collections (old trial balance leaves both out)
+        if ($withCollections && $want('PV') && Schema::hasTable('t_pvoucher_master') && Schema::hasTable('t_pvoucher_detail')) {
+            $pvq = DB::table('t_pvoucher_detail as D')->join('t_pvoucher_master as M', 'M.pvoucher_no', '=', 'D.pvoucher_no')
+                ->whereIn('M.added_by', $ids)
+                ->when($vendorId, fn ($q) => $q->where('M.vendor_id', $vendorId));
+            if ($type === 'DR') $pvq->whereBetween('M.pv_date', [$from, $to]);
+            if ($type === 'DM') $pvq->whereBetween(DB::raw("DATE_FORMAT(M.pv_date, '%Y-%m')"), [$from, $to]);
+            if ($type === 'DE') $pvq->whereDate('M.created_at', $from);
+            $pvLines = $pvq->get(['D.id', 'M.added_by', 'M.pv_date', 'M.created_at', 'M.vendor_id', 'M.document_no', 'M.pvoucher_no', 'M.bank',
+                'D.acc_code', 'D.amount', 'D.ap_invoice_no'])
+                ->map(function ($l) {
+                    $l->pv_date = $l->pv_date ? Carbon::parse($l->pv_date) : null;
+                    $l->created_at = $l->created_at ? Carbon::parse($l->created_at) : null;
+                    $l->declared_month = $l->pv_date ? $l->pv_date->format('Y-m') : '';
+                    return $l;
+                });
+            $preload($pvLines, 'vendor_id');
+
+            foreach ($pvLines as $l) {
+                $amt = (float) $l->amount;
+                if ($amt == 0) continue;
+                $b = $base($l, $l->pv_date, 'PV', $l->document_no ?: $l->pvoucher_no, $l->ap_invoice_no, 'CD', $l->vendor_id);
+                $add($b, $l->acc_code, $acct($l->added_by, $l->acc_code), $amt, 0);    // Dr Accounts Payable / Advances to Suppliers
+                $add($b, $l->bank, $acct($l->added_by, $l->bank), 0, $amt);            // Cr Cash / Bank
+            }
+        }
+
         /* ================= AP INVOICE (purchases + expenses) ================= */
         if ($want('AP')) {
             $apMasters = PurchaseExpenseMaster::whereIn('added_by', $ids)->active()->where('record_status', 'posted')

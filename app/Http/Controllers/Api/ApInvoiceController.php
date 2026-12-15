@@ -165,7 +165,8 @@ abstract class ApInvoiceController extends SalesController
             'grand_total'          => ['required', 'numeric', 'min:0'],
             'lines'                => ['required', 'array', 'min:1'],
             'lines.*.item_id'      => ['nullable', 'integer'],          // Expenses: no Item column → the default item (VARIOUS EXPENSES)
-            'lines.*.new_account_name' => ['nullable', 'string', 'max:150'],  // account typed in the search, created on save
+            'lines.*.new_account_name' => ['nullable', 'string', 'max:150'],
+            'lines.*.tax_type_id'  => ['nullable', 'integer'],                // the line's Tax Type (the item's is only the default)  // account typed in the search, created on save
             'lines.*.unit_type_id' => ['nullable', 'integer'],
             'lines.*.qty'          => ['required', 'numeric', 'gt:0'],
             'lines.*.price'        => ['required', 'numeric', 'min:0'],
@@ -285,6 +286,7 @@ abstract class ApInvoiceController extends SalesController
                 'non_vat'         => $non,
                 'zero_rated'      => $zero,
                 'account_code'    => $l['account_code'] ?? null,
+                'tax_type_id'     => !empty($l['tax_type_id']) ? (int) $l['tax_type_id'] : null,   // saved only once the column exists
             ];
         }
         return $rows;

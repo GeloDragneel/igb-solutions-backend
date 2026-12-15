@@ -492,6 +492,7 @@ class PurchaseOrderController extends PurchaseController
                     'non_vat' => $l['non_vat'], 'zero_rated' => $l['zero_rated'], 'discount_amount' => $l['discount_amount'],
                     '2307_vt_declared_month' => $vt, '2307_it_declared_month' => $it,
                     'po_date' => $master['po_date'], 'document_no' => $master['document_no'], 'vendor_id' => $master['vendor_id'],
+                    'tax_type_id' => $l['tax_type_id'] ?? null,     // the line's Tax Type (kept only once the column exists)
                     'trans_type' => 'Purchases', 'created_at' => now(), 'updated_at' => now(),
                 ]));
             }
@@ -562,6 +563,7 @@ class PurchaseOrderController extends PurchaseController
                     'non_vat' => $l['non_vat'], 'zero_rated' => $l['zero_rated'], 'discount_amount' => $l['discount_amount'],
                     '2307_vt_declared_month' => $vt, '2307_it_declared_month' => $it,
                     'po_date' => $master['po_date'], 'document_no' => $master['document_no'], 'vendor_id' => $master['vendor_id'],
+                    'tax_type_id' => $l['tax_type_id'] ?? null,     // the line's Tax Type (kept only once the column exists)
                     'trans_type' => 'Purchases', 'created_at' => now(), 'updated_at' => now(),
                 ]));
             }

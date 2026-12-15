@@ -873,6 +873,13 @@ class SalesController extends Controller
         return response()->json(['token' => $token, 'message' => 'Override approved']);
     }
 
+    /** t_sales_invoice_detail has the tax_type_id column (migration 2026_12_15_000002) */
+    private ?bool $lineTaxColCache = null;
+    protected function lineTaxCol(): bool
+    {
+        return $this->lineTaxColCache ??= \Illuminate\Support\Facades\Schema::hasColumn('t_sales_invoice_detail', 'tax_type_id');
+    }
+
     public function store(Request $request)
     {
         return $this->save($request, null);
@@ -945,6 +952,7 @@ class SalesController extends Controller
             'lines.*.discount'     => ['nullable', 'numeric', 'min:0'],
             'lines.*.vat_type'     => ['required', 'in:vatable,exempt,zero,nonvat'],
             'lines.*.account_code' => ['nullable', 'string', 'max:10'],
+            'lines.*.tax_type_id'  => ['nullable', 'integer'],           // the line's Tax Type (the item's is only the default)
         ], [
             'invalid_reason.required_if' => 'Reason is required.',
         ]);
@@ -1004,7 +1012,7 @@ class SalesController extends Controller
                 'non_vat'         => $non,
                 'zero_rated'      => $zero,
                 'account_code'    => $l['account_code'] ?? null,
-            ];
+            ] + ($this->lineTaxCol() ? ['tax_type_id' => !empty($l['tax_type_id']) ? (int) $l['tax_type_id'] : null] : []);
         }
 
         // ---------- totals from the form + safety check ----------
@@ -1099,7 +1107,8 @@ class SalesController extends Controller
 
             // replace the lines
             $invoice->details()->delete();
-            $invoice->details()->createMany(array_map(fn ($l) => $l + [
+            // unguarded: tax_type_id may not be in the model's $fillable yet
+            \Illuminate\Database\Eloquent\Model::unguarded(fn () => $invoice->details()->createMany(array_map(fn ($l) => $l + [
                 'currency'               => $invoice->currency,
                 'ex_rate'                => $invoice->ex_rate,
                 'added_by'               => $addedBy,
@@ -1113,7 +1122,7 @@ class SalesController extends Controller
                 '2307_vt_declared_month' => $invoice->{'2307_vt_declared_month'},
                 '2307_it_declared_month' => $invoice->{'2307_it_declared_month'},
                 'trans_type'             => $transType,
-            ], $lineRows));
+            ], $lineRows)));
             if ($this->salesCounts($invoice)) $this->salesStockMove($invoice->invoice_no, -1);
             if ($scan) {
                 $scan->update([
@@ -1376,6 +1385,7 @@ class SalesController extends Controller
             'lines.*.discount'     => ['nullable', 'numeric', 'min:0'],
             'lines.*.vat_type'     => ['required', 'in:vatable,exempt,zero,nonvat'],
             'lines.*.account_code' => ['nullable', 'string', 'max:10'],
+            'lines.*.tax_type_id'  => ['nullable', 'integer'],           // the line's Tax Type (the item's is only the default)
         ];
     }
     // First status whose name starts with one of $names (Eloquent)
@@ -1416,7 +1426,7 @@ class SalesController extends Controller
                 'non_vat'         => $non,
                 'zero_rated'      => $zero,
                 'account_code'    => $l['account_code'] ?? null,
-            ];
+            ] + ($this->lineTaxCol() ? ['tax_type_id' => !empty($l['tax_type_id']) ? (int) $l['tax_type_id'] : null] : []);
         }
         return $rows;
     }

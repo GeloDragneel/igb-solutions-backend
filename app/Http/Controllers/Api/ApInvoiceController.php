@@ -47,7 +47,7 @@ abstract class ApInvoiceController extends SalesController
     protected string $apModule;        // ticket module name
     protected array  $apTransferTo;    // where a scanned receipt can be moved
     protected string $apDefaultItem;   // REGEXP for the default scan line item
-    protected array  $apAccountPrefix = ['1', '5', '6', '8']; // 1 = Assets (equipment, supplies, prepaid …) + old doGetChartsOfDetails
+    protected array  $apAccountPrefix = ['6']; // 1 = Assets (equipment, supplies, prepaid …) + old doGetChartsOfDetails
 
     /* =====================================================================
        Helpers (prefixed with "ap" so they never clash with SalesController)
@@ -164,7 +164,8 @@ abstract class ApInvoiceController extends SalesController
             'total'                => ['required', 'numeric'],
             'grand_total'          => ['required', 'numeric', 'min:0'],
             'lines'                => ['required', 'array', 'min:1'],
-            'lines.*.item_id'      => ['required', 'integer'],
+            'lines.*.item_id'      => ['nullable', 'integer'],          // Expenses: no Item column → the default item (VARIOUS EXPENSES)
+            'lines.*.new_account_name' => ['nullable', 'string', 'max:150'],  // account typed in the search, created on save
             'lines.*.unit_type_id' => ['nullable', 'integer'],
             'lines.*.qty'          => ['required', 'numeric', 'gt:0'],
             'lines.*.price'        => ['required', 'numeric', 'min:0'],
@@ -172,6 +173,62 @@ abstract class ApInvoiceController extends SalesController
             'lines.*.vat_type'     => ['required', 'in:vatable,exempt,zero,nonvat'],
             'lines.*.account_code' => ['nullable', 'string', 'max:10'],
         ];
+    }
+
+    /** lines without an item → the default item of this module (Expenses: VARIOUS EXPENSES – VAT), else 0 */
+    protected function apFillItems(int $addedBy, array $lines): array
+    {
+        $default = null;
+        foreach ($lines as $i => $l) {
+            if (!empty($l['item_id'])) continue;
+            $default ??= (int) (DB::table('m_items')->where('added_by', $addedBy)
+                ->whereRaw('UPPER(TRIM(description)) REGEXP ?', [$this->apDefaultItem])->value('id') ?: 0);
+            $lines[$i]['item_id'] = $default;
+        }
+        return $lines;
+    }
+
+    /**
+     * lines with a new account name (typed in the account search, not in the Charts of Account yet):
+     * the account is created now – next free code, same header as the other expense (6xxxx) / purchase (5xxxx) accounts –
+     * and the line gets its code. An account with the same name already there is used instead.
+     */
+    protected function apNewAccounts(int $addedBy, array $lines): array
+    {
+        $all = null;
+        $made = [];
+        $norm = fn ($v) => strtolower(preg_replace('/[^a-z0-9]+/i', '', (string) $v));
+        foreach ($lines as $i => $l) {
+            $name = trim(preg_replace('/\s+/', ' ', (string) ($l['new_account_name'] ?? '')));
+            if ($name === '' || !empty($l['account_code'])) continue;
+            $name = mb_substr($name, 0, 150);
+            if (isset($made[$norm($name)])) { $lines[$i]['account_code'] = $made[$norm($name)]; continue; }
+
+            $all ??= DB::table('m_charts_of_account')->where('added_by', $addedBy)->get();
+            if ($own = $all->first(fn ($a) => $norm($a->account_name) === $norm($name))) {
+                $lines[$i]['account_code'] = $made[$norm($name)] = (string) $own->account_code;
+                continue;
+            }
+            $posting = $all->filter(fn ($a) => (string) ($a->root_name ?? '') !== '' && (string) $a->root_name !== '0');
+            $first = $this->apType === 'Expenses' ? '6' : '5';
+            $sib = $posting->first(fn ($a) => str_starts_with((string) $a->account_code, $first))
+                ?? $posting->first(fn ($a) => preg_match('/expense/i', (string) $a->account_name));
+            abort_unless($sib, 422, "Couldn't add \"{$name}\": there's no expense account to put it under. Add it in Charts of Account first.");
+
+            $codes = $all->pluck('account_code')->map(fn ($c) => (string) $c)->flip();
+            $next = (int) $all->where('root_name', $sib->root_name)->max(fn ($a) => (int) $a->account_code) + 1;
+            while (isset($codes[(string) $next])) $next++;
+
+            $row = (array) $sib;
+            unset($row['id']);
+            $row['account_code'] = (string) $next;
+            $row['account_name'] = $name;
+            foreach (['created_at', 'updated_at'] as $ts) if (array_key_exists($ts, $row)) $row[$ts] = now();
+            DB::table('m_charts_of_account')->insert($row);
+            $all->push((object) $row);
+            $lines[$i]['account_code'] = $made[$norm($name)] = (string) $next;
+        }
+        return $lines;
     }
 
     protected function apLineRows(array $lines): array
@@ -740,7 +797,7 @@ abstract class ApInvoiceController extends SalesController
             'invoice_status_id'      => $dataMaster['invoice_status_id'],
             '2307_vt_declared_month' => $vt,
             '2307_it_declared_month' => $it,
-        ], $this->apLineRows($d['lines']));
+        ], $this->apLineRows($this->apFillItems((int) $addedBy, $d['lines'])));
 
         if ($action === 'VOID') {
             $dataMaster['invoice_status_id'] = 5;
@@ -798,6 +855,7 @@ abstract class ApInvoiceController extends SalesController
             return $refuse;
         }
  
+        $d['lines'] = $this->apFillItems((int) $addedBy, $d['lines']);
         $lineRows = $this->apLineRows($d['lines']);
         $linesNet = array_sum(array_map(fn ($l) => $l['amount'] - $l['discount_amount'], $lineRows));
         $wtaxVt = $this->r4($d['2307_vt'] ?? 0);
@@ -810,6 +868,10 @@ abstract class ApInvoiceController extends SalesController
             return response()->json(['message' => "Grand total doesn't match the items (expected {$expected}, got {$grand}). Please refresh and try again."], 422);
         }
  
+        // new accounts typed on the lines → Charts of Account (only now, the bill is about to be saved)
+        $d['lines'] = $this->apNewAccounts((int) $addedBy, $d['lines']);
+        $lineRows = $this->apLineRows($d['lines']);
+
         $scanStatus = match ($scanAction) {
             'invalid' => 2, 'partial_invalid' => 3, 'cancel' => 5,
             default   => $record === 'billing' ? 4 : 1,
@@ -929,6 +991,7 @@ abstract class ApInvoiceController extends SalesController
             return $refuse;
         }
 
+        $d['lines'] = $this->apFillItems((int) $addedBy, $d['lines']);
         $lineRows = $this->apLineRows($d['lines']);
         $linesNet = array_sum(array_map(fn ($l) => $l['amount'] - $l['discount_amount'], $lineRows));
         $wtaxVt = $this->r4($d['2307_vt'] ?? 0);
@@ -939,6 +1002,8 @@ abstract class ApInvoiceController extends SalesController
         if (abs($expected - $grand) > 0.01) {
             return response()->json(['message' => "Grand total doesn't match the items (expected {$expected}, got {$grand}). Please refresh and try again."], 422);
         }
+        $d['lines'] = $this->apNewAccounts((int) $addedBy, $d['lines']);
+        $lineRows = $this->apLineRows($d['lines']);
 
         return DB::transaction(function () use ($d, $inv, $addedBy, $lineRows, $wtaxVt, $wtaxIt, $grand) {
             $statusId = $this->apStatusFor($addedBy, $d['account_code'] ?? null, $inv->invoice_status_id, $inv, $grand);

@@ -332,7 +332,8 @@ class ProductController extends SalesController
             'components.*.component_item_id' => ['required', 'integer', 'min:1'],
             'components.*.quantity'    => ['required', 'numeric', 'gt:0'],
             'components.*.unit_type_id' => ['nullable', 'integer'],                     // the component's unit (PC, BOX, LITER …)
-            'components.*.unit_qty'    => ['nullable', 'numeric', 'gt:0'],               // base units in that unit (BOX = 12)
+            'components.*.unit_qty'    => ['nullable', 'numeric', 'gt:0'],
+            'components.*.unit_cost'   => ['nullable', 'numeric', 'min:0'],              // typed Unit Cost (empty = last unit cost × unit size)               // base units in that unit (BOX = 12)
         ];
     }
 
@@ -490,6 +491,8 @@ class ProductController extends SalesController
                 ] + ($unitCols ? [
                     'unit_type_id' => !empty($r['unit_type_id']) ? (int) $r['unit_type_id'] : null,
                     'unit_qty'     => isset($r['unit_qty']) && (float) $r['unit_qty'] > 0 ? (float) $r['unit_qty'] : 1,
+                ] : []) + (Schema::connection((new Items)->getConnectionName())->hasColumn('m_item_components', 'unit_cost') ? [
+                    'unit_cost'    => isset($r['unit_cost']) && $r['unit_cost'] !== '' && $r['unit_cost'] !== null ? (float) $r['unit_cost'] : null,
                 ] : []));
             }
         });
@@ -642,7 +645,8 @@ class ProductController extends SalesController
                 ->leftJoin('m_items as I', 'I.id', '=', 'C.component_item_id')
                 ->where('C.item_id', $id)->orderBy('C.sort_order')->orderBy('C.id')
                 ->get(array_merge(['C.id', 'C.component_item_id', 'C.quantity', 'I.item_code', 'I.description', 'I.last_unit_cost'],
-                    Schema::connection((new Items)->getConnectionName())->hasColumn('m_item_components', 'unit_type_id') ? ['C.unit_type_id', 'C.unit_qty'] : [])) : [],
+                    Schema::connection((new Items)->getConnectionName())->hasColumn('m_item_components', 'unit_type_id') ? ['C.unit_type_id', 'C.unit_qty'] : [],
+                    Schema::connection((new Items)->getConnectionName())->hasColumn('m_item_components', 'unit_cost') ? ['C.unit_cost'] : [])) : [],
         ]);
     }
 

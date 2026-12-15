@@ -1442,8 +1442,8 @@ class ReportController extends SalesController
         [$ids, $client, $branches] = $this->journalScope($request, $d['branch'] ?? 'current');
         if (!$ids) return response()->json(['rows' => [], 'branches' => []]);
 
-        // old: DeclaredMonth LIKE 'YYYY-%'  (no collections in the old summary)
-        $rows = $this->ledgerEntries($ids, 'DM', "{$year}-01", "{$year}-12", ['collections' => false]);
+        // collections (Receive Money) and payments (Pay Bill) included, same as the General Ledger
+        $rows = $this->ledgerEntries($ids, 'DM', "{$year}-01", "{$year}-12");
 
         $codes = $this->accountCodesParam($d['account_code'] ?? '');
         if ($codes) {
@@ -1525,8 +1525,9 @@ class ReportController extends SalesController
     private array $tbUnbalanced = [];
     private function trialBalanceRows(array $ids, string $type, string $from, string $to, array $opt = []): array
     {
-        // old trial balance: no collections, no cost of sales (normal + adjusting journal entries unless $opt['gj'] says otherwise)
-        $entries = $this->ledgerEntries($ids, $type, $from, $to, $opt + ['collections' => false]);
+        // every entry of the books: collections (Receive Money) and payments (Pay Bill) included, so cash / AR / AP match the
+        // General Ledger; no cost of sales (normal + adjusting journal entries unless $opt['gj'] says otherwise)
+        $entries = $this->ledgerEntries($ids, $type, $from, $to, $opt + ['collections' => true]);
 
         $modules = ['INV' => 'Sales / Invoices', 'GRN' => 'Receive Inventory', 'GJ' => 'General Journal'];
         $acc = [];

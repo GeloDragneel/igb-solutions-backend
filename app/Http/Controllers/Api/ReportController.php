@@ -1592,7 +1592,145 @@ class ReportController extends SalesController
     {
         return $this->partyLedger($request, 'vendor');
     }
+    /**
+     * Customer / Vendor Ledger (Peachtree style): every customer / vendor with its documents in the period
+     *   Customer (AR): Sales invoices on Accounts Receivable (Debit) · Receive Money incl. 2307 (Credit) · Credit Memo (Credit) / Debit Memo (Debit)
+     *   Vendor   (AP): Purchases / Expenses bills on Accounts Payable + Receive Inventory (Credit) · Pay Bill (Debit) · Debit Memo (Debit) / Credit Memo (Credit)
+     *   Balance Fwd = everything before the period · Balance = what the customer owes / what is owed to the vendor
+     *   Paid (*) = that invoice / bill is fully paid
+     */
     private function partyLedger(Request $request, string $party)
+    {
+        $key = $party === 'customer' ? 'customer_id' : 'vendor_id';
+        $ar = $party === 'customer';
+        $d = $request->validate([
+            'filter_type' => ['required', 'in:DR,DM,DE'],
+            'from'        => ['required', 'string', 'max:10'],
+            'to'          => ['nullable', 'string', 'max:10'],
+            $key          => ['nullable', 'integer'],                 // empty = all
+            'branch'      => ['nullable', 'string', 'max:20'],
+        ]);
+        $ft = $d['filter_type'];
+        $from = $d['from'];
+        $to = $ft === 'DE' ? $from : ($d['to'] ?? $from);
+        $only = !empty($d[$key]) ? (int) $d[$key] : null;
+
+        [$ids, $client, $branches] = $this->journalScope($request, $d['branch'] ?? 'current');
+        $base = ['company' => $this->companyHeader($client), 'branches' => $this->branchList($branches)];
+        $none = $base + ['party' => $party, 'parties' => [], 'totals' => ['amount' => 0, 'paid' => 0, 'balance' => 0]];
+        if (!$ids) return response()->json($none);
+
+        // documents of the period: declared month (DM) · date (DR) · date entered (DE)
+        $inPeriod = function ($q, string $dmCol, string $dateCol, string $createdCol) use ($ft, $from, $to) {
+            if ($ft === 'DM') $q->whereBetween($dmCol, [$from, $to]);
+            if ($ft === 'DR') $q->whereBetween($dateCol, [$from, "{$to} 23:59:59"]);
+            if ($ft === 'DE') $q->whereDate($createdCol, $from);
+        };
+        // payments count up to the end of the period
+        $asOf = $ft === 'DM' ? date('Y-m-t', strtotime("{$to}-01")) : $to;
+
+        $voidId = (int) (DB::table('m_invoice_status')->whereRaw("UPPER(name) LIKE 'VOID%'")->value('id') ?: 5);
+        $byIds = array_values(array_unique(array_filter(array_merge($ids, [(int) $this->addedByFor($request)]))));
+        $codes = ChartsOfAccount::whereIn('added_by', $byIds)->get(['account_code', 'account_name'])
+            ->filter(fn ($a) => preg_match($ar ? '/accounts?\s*receivable/i' : '/accounts?\s*payable/i', (string) $a->account_name))
+            ->pluck('account_code')->map(fn ($c) => (string) $c)->unique()->values()->all() ?: [$ar ? '12200' : '21100'];
+
+        $docs = [];   // [pid, date, trans_no, type, amount, no (for paid), url]
+        if ($ar) {
+            /* ---- receivables: Sales invoices on Accounts Receivable ---- */
+            $q = DB::table('t_sales_invoice_master')->whereIn('added_by', $ids)->where('trans_type', 'posted')
+                ->where(fn ($w) => $w->whereNull('invoice_status_id')->orWhere('invoice_status_id', '<>', $voidId))
+                ->whereIn('account_code', $codes)->when($only, fn ($w) => $w->where('customer_id', $only));
+            $inPeriod($q, 'declared_month', 'transaction_date', 'created_at');
+            foreach ($q->get(['invoice_no', 'document_no', 'customer_id', 'transaction_date', 'grand_total']) as $r) {
+                $docs[] = [(int) $r->customer_id, $r->transaction_date, $r->document_no ?: $r->invoice_no, 'SJ', (float) $r->grand_total, $r->invoice_no, '/view/sales/' . rawurlencode($r->invoice_no)];
+            }
+        } else {
+            /* ---- payables: Vendor invoices (Purchases / Expenses) on Accounts Payable ---- */
+            $pe = Schema::getColumnListing('t_purchase_expense_master');
+            $vcol = in_array('vendor_id', $pe, true) ? 'vendor_id' : 'customer_id';
+            $q = DB::table('t_purchase_expense_master')->whereIn('added_by', $ids)
+                ->where(fn ($w) => $w->whereNull('invoice_status_id')->orWhere('invoice_status_id', '<>', $voidId))
+                ->when(in_array('record_status', $pe, true), fn ($w) => $w->where('record_status', 'posted'))
+                ->whereIn('account_code', $codes)->when($only, fn ($w) => $w->where($vcol, $only));
+            $inPeriod($q, 'declared_month', 'transaction_date', 'created_at');
+            foreach ($q->get(['invoice_no', 'document_no', "{$vcol} as pid", 'trans_type', 'transaction_date', 'grand_total']) as $r) {
+                $exp = strtolower((string) $r->trans_type) === 'expenses';
+                $docs[] = [(int) $r->pid, $r->transaction_date, $r->document_no ?: $r->invoice_no, $exp ? 'CDJ' : 'PJ', (float) $r->grand_total, $r->invoice_no,
+                    ($exp ? '/view/expenses/' : '/view/purchases/') . rawurlencode($r->invoice_no)];
+            }
+            /* ---- payables: Purchase Orders (same as Pay Bill / Accounts Payable) ---- */
+            $pc = Schema::getColumnListing('t_porder_master');
+            $q = DB::table('t_porder_master')->whereIn('added_by', $ids)->where('po_status_id', '<>', 5)->when($only, fn ($w) => $w->where('vendor_id', $only));
+            $inPeriod($q, in_array('declared_month', $pc, true) ? 'declared_month' : DB::raw("DATE_FORMAT(po_date, '%Y-%m')"), 'po_date', 'created_at');
+            foreach ($q->get(['po_number', 'document_no', 'vendor_id', 'po_date', 'grand_total']) as $r) {
+                $docs[] = [(int) $r->vendor_id, $r->po_date, $r->po_number, 'PO', (float) $r->grand_total, $r->po_number, '/view/purchase-orders/' . rawurlencode($r->po_number)];
+            }
+        }
+
+        /* ---- Paid per document, up to the end of the period ---- */
+        $nos = array_values(array_unique(array_filter(array_column($docs, 5))));
+        $paid = [];
+        if ($nos) {
+            if ($ar && Schema::hasTable('t_rvoucher_detail')) {
+                // collected = cash + the 2307 withheld by the customer
+                $rc = Schema::getColumnListing('t_rvoucher_detail');
+                $wht = implode('', array_map(fn ($c) => " + COALESCE(`{$c}`,0)", array_values(array_intersect(['2307_vt', '2307_it'], $rc))));
+                $paid = DB::table('t_rvoucher_detail')->whereIn('invoice_no', $nos)
+                    ->where(fn ($w) => $w->whereNull('rv_date')->orWhere('rv_date', '<=', "{$asOf} 23:59:59"))
+                    ->groupBy('invoice_no')->selectRaw("invoice_no AS no, SUM(COALESCE(sub_total,0){$wht}) AS t")->pluck('t', 'no')->all();
+            }
+            if (!$ar && Schema::hasTable('t_pvoucher_detail')) {
+                // a PO also counts what was paid on its Receive Inventory
+                $gv = Schema::hasColumn('t_grn_master', 'grn_status_id') ? 'grn_status_id' : 'invoice_status_id';
+                $grnOf = DB::table('t_grn_master')->whereIn('ref_data', $nos)->where(fn ($w) => $w->whereNull($gv)->orWhere($gv, '<>', 5))
+                    ->pluck('ref_data', 'grn_no')->all();
+                $rows = DB::table('t_pvoucher_detail')->whereIn('ap_invoice_no', array_merge($nos, array_keys($grnOf)))
+                    ->where(fn ($w) => $w->whereNull('voucher_date')->orWhere('voucher_date', '<=', "{$asOf} 23:59:59"))
+                    ->groupBy('ap_invoice_no')->selectRaw('ap_invoice_no AS no, SUM(amount) AS t')->pluck('t', 'no')->all();
+                foreach ($rows as $no => $t) { $k = $grnOf[$no] ?? $no; $paid[$k] = ($paid[$k] ?? 0) + (float) $t; }
+            }
+            // Credit Memo on a sales invoice / Debit Memo on a vendor bill lowers what is owed
+            if (Schema::hasTable('t_memo_master')) {
+                $mq = DB::table('t_memo_master')->whereIn('ref_invoice_no', $nos)->where('status', 'posted')
+                    ->where('side', $ar ? 'customer' : 'supplier')->where('memo_type', $ar ? 'CM' : 'DM')->where('memo_date', '<=', $asOf)
+                    ->groupBy('ref_invoice_no')->selectRaw('ref_invoice_no AS no, SUM(total) AS t')->pluck('t', 'no')->all();
+                foreach ($mq as $no => $t) $paid[$no] = ($paid[$no] ?? 0) + (float) $t;
+            }
+        }
+
+        /* ---- per customer / vendor ---- */
+        $per = [];
+        foreach ($docs as [$pid, $date, $no, $type, $amt, $ref, $url]) {
+            $p = round((float) ($paid[$ref] ?? 0), 2);
+            $amt = round($amt, 2);
+            $per[$pid][] = ['date' => substr((string) $date, 0, 10), 'trans_no' => (string) $no, 'type' => $type,
+                'amount' => $amt, 'paid' => $p, 'balance' => round($amt - $p, 2), 'url' => $url];
+        }
+        $vc = Schema::getColumnListing('m_vendor_customer');
+        $codeCol = collect(['short_name', 'code', 'vendor_code', 'customer_code', 'contact_code'])->first(fn ($c) => in_array($c, $vc, true));
+        $info = DB::table('m_vendor_customer')->whereIn('id', array_keys($per) ?: [0])->get(array_filter(['id', 'name', $codeCol]))->keyBy('id');
+
+        $out = [];
+        $tot = ['amount' => 0.0, 'paid' => 0.0, 'balance' => 0.0];
+        foreach ($per as $pid => $rows) {
+            usort($rows, fn ($a, $b) => [$a['date'], $a['trans_no']] <=> [$b['date'], $b['trans_no']]);
+            $g = ['amount' => 0.0, 'paid' => 0.0, 'balance' => 0.0];
+            foreach ($rows as $r) { foreach ($g as $k => $_) $g[$k] += $r[$k]; }
+            $out[] = ['id' => $pid,
+                'code' => $codeCol ? trim((string) ($info[$pid]->{$codeCol} ?? '')) : '',
+                'name' => trim((string) ($info[$pid]->name ?? '')) ?: ($ar ? 'WALK IN' : '—'),
+                'rows' => $rows] + array_map(fn ($v) => round($v, 2), $g);
+            foreach ($tot as $k => $_) $tot[$k] += $g[$k];
+        }
+        usort($out, fn ($a, $b) => strcasecmp($a['code'] ?: $a['name'], $b['code'] ?: $b['name']));
+
+        return response()->json($base + ['party' => $party, 'parties' => $out, 'totals' => array_map(fn ($v) => round($v, 2), $tot)]);
+    }
+
+    /* old Customer / Vendor Ledger (General Ledger lines of one customer / vendor) – replaced by partyLedger() above
+    private function partyLedgerOld(Request $request, string $party)
+
     {
         $key = $party === 'customer' ? 'customer_id' : 'vendor_id';
 
@@ -1622,6 +1760,7 @@ class ReportController extends SalesController
             'rows'     => $rows,
         ]);
     }
+    */
         /* ---------- Trial balance totals per account (old doGetTrialBalanceList) ---------- */
     private array $tbUnbalanced = [];
     private function trialBalanceRows(array $ids, string $type, string $from, string $to, array $opt = []): array

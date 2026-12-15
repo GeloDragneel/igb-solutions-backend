@@ -47,7 +47,7 @@ abstract class ApInvoiceController extends SalesController
     protected string $apModule;        // ticket module name
     protected array  $apTransferTo;    // where a scanned receipt can be moved
     protected string $apDefaultItem;   // REGEXP for the default scan line item
-    protected array  $apAccountPrefix = ['6']; // 1 = Assets (equipment, supplies, prepaid …) + old doGetChartsOfDetails
+    protected array  $apAccountPrefix = ['1', '5', '6', '8']; // 1 = Assets (equipment, supplies, prepaid …) + old doGetChartsOfDetails
 
     /* =====================================================================
        Helpers (prefixed with "ap" so they never clash with SalesController)
@@ -175,17 +175,44 @@ abstract class ApInvoiceController extends SalesController
         ];
     }
 
-    /** lines without an item → the default item of this module (Expenses: VARIOUS EXPENSES – VAT), else 0 */
+    /**
+     * lines without an item (Expenses: the Item column is hidden) → the default item of this client:
+     * VARIOUS EXPENSES – VAT, else any VARIOUS EXPENSES item, else one is created once
+     * (t_purchase_expense_detail.item_id must point to a real item)
+     */
     protected function apFillItems(int $addedBy, array $lines): array
     {
         $default = null;
         foreach ($lines as $i => $l) {
             if (!empty($l['item_id'])) continue;
-            $default ??= (int) (DB::table('m_items')->where('added_by', $addedBy)
-                ->whereRaw('UPPER(TRIM(description)) REGEXP ?', [$this->apDefaultItem])->value('id') ?: 0);
+            $default ??= $this->apDefaultItemId($addedBy);
             $lines[$i]['item_id'] = $default;
         }
         return $lines;
+    }
+
+    protected function apDefaultItemId(int $addedBy): int
+    {
+        $items = fn () => DB::table('m_items')->where('added_by', $addedBy);
+        $id = $items()->whereRaw('UPPER(TRIM(description)) REGEXP ?', [$this->apDefaultItem])->value('id')
+            ?? $items()->whereRaw("UPPER(TRIM(description)) LIKE 'VARIOUS EXPENSE%'")->orderBy('id')->value('id');
+        if ($id) return (int) $id;
+
+        // none yet → make "VARIOUS EXPENSES - VAT" (a copy of one of the client's items, amounts cleared)
+        $cols = Schema::getColumnListing('m_items');
+        $base = (array) ($items()->orderBy('id')->first() ?? []);
+        unset($base['id']);
+        $code = 'VAREXP';
+        $n = 1;
+        while ($items()->where('item_code', $code)->exists()) $code = 'VAREXP' . (++$n);
+        $row = array_merge($base, ['item_code' => $code, 'description' => 'VARIOUS EXPENSES - VAT', 'added_by' => $addedBy]);
+        foreach (['price', 'last_unit_cost', 'inventory_qty', 'minimum_stock', 'reorder_qty', 'reorder_quantity', 'beginning_qty', 'beginning_cost'] as $c) {
+            if (array_key_exists($c, $row)) $row[$c] = 0;
+        }
+        foreach (['image', 'photo', 'barcode', 'sku'] as $c) if (array_key_exists($c, $row)) $row[$c] = null;
+        foreach (['created_at', 'updated_at'] as $c) if (in_array($c, $cols, true)) $row[$c] = now();
+        $row = array_intersect_key($row, array_flip($cols));
+        return (int) DB::table('m_items')->insertGetId($row);
     }
 
     /**

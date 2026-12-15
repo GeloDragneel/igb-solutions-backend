@@ -1853,9 +1853,11 @@ class ReportController extends SalesController
             $line('Expenses', fn ($id) => $expenses[$id] ?? 0),
         ];
 
+        // Total = Sales − Purchases − Expenses (was the 3 added together)
         $colTotals = [];
         foreach ($users as $u) {
-            $colTotals[$u['id']] = round(array_sum(array_map(fn ($r) => $r['values'][$u['id']], $rows)), 2);
+            $v = fn (int $i) => $rows[$i]['values'][$u['id']];
+            $colTotals[$u['id']] = round($v(0) - $v(1) - $v(2), 2);
         }
 
         return response()->json([
@@ -3382,7 +3384,18 @@ class ReportController extends SalesController
                 $cogs[$c]['extra'] = 0;
             }
             // purchases and cost of sales are kept apart: Ending = Beginning + Purchases − Cost of Sales
-            $purchases = $this->itsGroup($ap()->whereRaw('LOWER(m.trans_type) = ?', ['purchases']), 'x.account_code', 'm.declared_month', $amt('x'), 'm.invoice_no');
+            //   (a bill line on a 2xxxx payable account only clears a PO already received → not a purchase again)
+            $purchases = $this->itsGroup($ap()->whereRaw('LOWER(m.trans_type) = ?', ['purchases'])->where('x.account_code', 'not like', '2%'),
+                'x.account_code', 'm.declared_month', $amt('x'), 'm.invoice_no');
+            // + Receive Inventory (PO → GRN), on the item's Inventory account, net of VAT – the stock that came in this period
+            $purchases = $this->itsMerge($purchases, $this->itsGroup(
+                DB::table('t_grn_detail as x')
+                    ->join('t_grn_master as m', 'm.grn_no', '=', 'x.grn_no')
+                    ->leftJoin('m_items as I', 'I.id', '=', 'x.item_id')
+                    ->whereIn('m.receive_by', $ids)->where('m.invoice_status_id', '<>', 5)
+                    ->whereBetween('m.declared_month', [$from, $to]),
+                "COALESCE(NULLIF(NULLIF(I.gl_inventory_account, ''), '0'), x.account_code)", 'm.declared_month', $amt('x'), 'm.grn_no'
+            ));
 
             // EXPENSES – 6xxxx and 8xxxx of trans_type = Expenses (with Non-VAT total)
             // (Purchases lines are all in Cost of Sales now, so they are not counted twice)

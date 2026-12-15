@@ -1498,7 +1498,7 @@ class ReportController extends SalesController
     private function trialBalanceRows(array $ids, string $type, string $from, string $to, array $opt = []): array
     {
         // old trial balance: no collections, no cost of sales (normal + adjusting journal entries unless $opt['gj'] says otherwise)
-        $entries = $this->ledgerEntries($ids, $type, $from, $to, ['collections' => false] + $opt);
+        $entries = $this->ledgerEntries($ids, $type, $from, $to, $opt + ['collections' => false]);
 
         $modules = ['INV' => 'Sales / Invoices', 'GRN' => 'Receive Inventory', 'GJ' => 'General Journal'];
         $acc = [];
@@ -1609,7 +1609,7 @@ class ReportController extends SalesController
         };
 
         foreach ($years as $year) {
-            $rows = $ids ? $this->trialBalanceRows($ids, 'DR', "{$year}-01-01", "{$year}-12-31") : [];
+            $rows = $ids ? $this->trialBalanceRows($ids, 'DR', "{$year}-01-01", "{$year}-12-31", ['collections' => true]) : [];   // Receive Money collections count (same cash as the Cash Flow)
 
             $income = $cos = $expense = $otherIncome = $otherExpense = 0.0;
 

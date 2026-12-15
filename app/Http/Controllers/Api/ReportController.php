@@ -4897,10 +4897,8 @@ class ReportController extends SalesController
             ->pluck('account_code')->map(fn ($c) => (string) $c)->unique()->values()->all();
         $q->whereIn('M.account_code', $arapCodes ?: [$ar ? '12200' : '21100']);
 
-        // only NOT paid: no receipt voucher (t_rvoucher_detail) / payment voucher (t_pvoucher_detail) at all
-        $vt = $ar ? 't_rvoucher_detail' : 't_pvoucher_detail';
-        $link = $ar ? 'invoice_no' : 'ap_invoice_no';
-        if (Schema::hasTable($vt)) $q->whereNotExists(fn ($v) => $v->from($vt)->whereColumn("{$vt}.{$link}", 'M.invoice_no'));
+        // partly paid invoices stay: amount due = total − collected / paid (below); fully paid ones drop out there
+        // (before: any invoice with a receipt / payment voucher was left out, so a PARTIAL balance never showed)
         if ($ft === 'AS') $q->where('M.transaction_date', '<=', $asOfDate);
         if ($ft === 'DM') $q->whereBetween('M.declared_month', [$from, $to]);
         if ($ft === 'DR') $q->whereBetween('M.transaction_date', [$from, $to]);
@@ -4915,9 +4913,12 @@ class ReportController extends SalesController
         $nos = $invoices->pluck('invoice_no')->filter()->unique()->values();
         if ($nos->isNotEmpty()) {
             if ($ar && Schema::hasTable('t_rvoucher_detail')) {
+                // collected = cash + the 2307 withheld by the customer (both lower what is still owed)
+                $rvc = $this->vsCols('t_rvoucher_detail');
+                $wht = implode('', array_map(fn ($c) => " + COALESCE(`{$c}`,0)", array_values(array_intersect(['2307_vt', '2307_it'], $rvc))));
                 $paid = DB::table('t_rvoucher_detail')->whereIn('invoice_no', $nos)
                     ->where(fn ($w) => $w->whereNull('rv_date')->orWhere('rv_date', '<=', $asOfDate))
-                    ->groupBy('invoice_no')->selectRaw('invoice_no, SUM(sub_total) AS t')->pluck('t', 'invoice_no')->all();
+                    ->groupBy('invoice_no')->selectRaw("invoice_no, SUM(COALESCE(sub_total,0){$wht}) AS t")->pluck('t', 'invoice_no')->all();
             }
             if (!$ar && Schema::hasTable('t_pvoucher_detail')) {
                 $paid = DB::table('t_pvoucher_detail')->whereIn('ap_invoice_no', $nos)

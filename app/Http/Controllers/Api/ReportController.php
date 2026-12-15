@@ -1155,11 +1155,19 @@ class ReportController extends SalesController
                     return $l;
                 });
             $preload($pvLines, 'vendor_id');
+            // what each payment paid → which page the Reference opens (purchases / expenses / po / grn)
+            $pvRefs = $pvLines->pluck('ap_invoice_no')->filter()->unique()->values();
+            $pvPo  = $pvRefs->isEmpty() ? collect() : DB::table('t_porder_master')->whereIn('po_number', $pvRefs)->pluck('po_number')->flip();
+            $pvGrn = $pvRefs->isEmpty() ? collect() : DB::table('t_grn_master')->whereIn('grn_no', $pvRefs)->pluck('grn_no')->flip();
+            $pvExp = $pvRefs->isEmpty() ? collect() : DB::table('t_purchase_expense_master')->whereIn('invoice_no', $pvRefs)
+                ->whereRaw("LOWER(trans_type) = 'expenses'")->pluck('invoice_no')->flip();
 
             foreach ($pvLines as $l) {
                 $amt = (float) $l->amount;
                 if ($amt == 0) continue;
                 $b = $base($l, $l->pv_date, 'PV', $l->document_no ?: $l->pvoucher_no, $l->ap_invoice_no, 'CD', $l->vendor_id);
+                $r = (string) $l->ap_invoice_no;
+                $b['pay_for'] = isset($pvPo[$r]) ? 'po' : (isset($pvGrn[$r]) ? 'grn' : (isset($pvExp[$r]) ? 'expenses' : 'purchases'));
                 $add($b, $l->acc_code, $acct($l->added_by, $l->acc_code), $amt, 0);    // Dr Accounts Payable / Advances to Suppliers
                 $add($b, $l->bank, $acct($l->added_by, $l->bank), 0, $amt);            // Cr Cash / Bank
             }

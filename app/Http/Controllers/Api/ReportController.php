@@ -5258,6 +5258,14 @@ class ReportController extends SalesController
             }
         }
 
+        // + Credit Memo on a sales invoice / Debit Memo on a vendor bill (same Paid as the Customer / Vendor Ledger)
+        if ($nos->isNotEmpty() && Schema::hasTable('t_memo_master')) {
+            $memo = DB::table('t_memo_master')->whereIn('ref_invoice_no', $nos)->where('status', 'posted')
+                ->where('side', $ar ? 'customer' : 'supplier')->where('memo_type', $ar ? 'CM' : 'DM')->where('memo_date', '<=', $asOfDate)
+                ->groupBy('ref_invoice_no')->selectRaw('ref_invoice_no AS no, SUM(total) AS t')->pluck('t', 'no')->all();
+            foreach ($memo as $no => $t) $paid[$no] = ($paid[$no] ?? 0) + (float) $t;
+        }
+
         // --- parties
         $partyIds = $invoices->pluck('party_id')->filter()->unique();
         $names = DB::table('m_vendor_customer')->whereIn('id', $partyIds)->pluck('name', 'id');
@@ -5268,7 +5276,7 @@ class ReportController extends SalesController
             $gross = round((float) $inv->grand_total, 2);
             $p = round((float) ($paid[$inv->invoice_no] ?? 0), 2);
             $due = round($gross - $p, 2);
-            if (abs($due) < 0.005) continue; // fully paid
+            // if (abs($due) < 0.005) continue; // fully paid – shown too now (Paid column)
 
             $date = $inv->transaction_date ? substr((string) $inv->transaction_date, 0, 10) : null;
             $days = $date ? max(0, Carbon::parse($date)->diffInDays($asOf, false)) : 0;
@@ -5304,16 +5312,24 @@ class ReportController extends SalesController
             if (!empty($d['party_id'])) $g->where('P.vendor_id', $d['party_id']);
             $pos = $g->get(['P.id', 'P.po_number', 'P.document_no', 'P.vendor_id', 'P.po_date AS first_date', 'P.grand_total AS received']);
 
-            $poPaid = $pos->isEmpty() ? [] : DB::table('t_pvoucher_detail')->whereIn('ap_invoice_no', $pos->pluck('po_number'))
-                ->where(fn ($w) => $w->whereNull('voucher_date')->orWhere('voucher_date', '<=', $asOfDate))
-                ->groupBy('ap_invoice_no')->selectRaw('ap_invoice_no AS no, SUM(amount) AS t')->pluck('t', 'no')->all();
+            // paid on the PO + paid on its Receive Inventory (same as the Vendor Ledger)
+            $poPaid = [];
+            if ($pos->isNotEmpty()) {
+                $gv = Schema::hasColumn('t_grn_master', 'grn_status_id') ? 'grn_status_id' : 'invoice_status_id';
+                $grnOf = DB::table('t_grn_master')->whereIn('ref_data', $pos->pluck('po_number'))->where(fn ($w) => $w->whereNull($gv)->orWhere($gv, '<>', 5))
+                    ->pluck('ref_data', 'grn_no')->all();
+                $pv = DB::table('t_pvoucher_detail')->whereIn('ap_invoice_no', array_merge($pos->pluck('po_number')->all(), array_keys($grnOf)))
+                    ->where(fn ($w) => $w->whereNull('voucher_date')->orWhere('voucher_date', '<=', $asOfDate))
+                    ->groupBy('ap_invoice_no')->selectRaw('ap_invoice_no AS no, SUM(amount) AS t')->pluck('t', 'no')->all();
+                foreach ($pv as $no => $t) { $k = $grnOf[$no] ?? $no; $poPaid[$k] = ($poPaid[$k] ?? 0) + (float) $t; }
+            }
             $poNames = DB::table('m_vendor_customer')->whereIn('id', $pos->pluck('vendor_id')->filter()->unique())->pluck('name', 'id');
 
             foreach ($pos as $po) {
                 $gross = round((float) $po->received, 2);
                 $p = round((float) ($poPaid[$po->po_number] ?? 0), 2);
                 $due = round($gross - $p, 2);
-                if ($due < 0.005) continue;                      // paid in full (or paid ahead)
+                // if ($due < 0.005) continue;                   // paid in full – shown too now (Paid column)
                 $date = substr((string) $po->first_date, 0, 10);
                 $days = (int) floor(max(0, Carbon::parse($date)->diffInDays($asOf, false)));
                 $row = [
@@ -7158,7 +7174,6 @@ class ReportController extends SalesController
         ]);
     }
 
-
     /* =====================================================================
        REVERTED SUMMARY  (old pages/Reports/Reverted_Summary.php)
        Paste INSIDE ReportController, under the VAT Summary block — it reuses its helpers (vsPick, vsTable, vsOnly, vsVendor).
@@ -7168,7 +7183,7 @@ class ReportController extends SalesController
        GET  /reports/reverted/{type}/{invoiceNo}    one invoice (old doGetMasterInfo + doGetTableDetails)   type = sales|purchase|expense
        GET  /reports/reverted/{type}/{invoiceNo}/attachment   the invoice's file (S3) for the popup viewer
        POST /reports/reverted/{type}/{invoiceNo}/audit   AUDITOR → Audited (old doAuditReview)
-       ===================================================================== */
+    ===================================================================== */
 
     private const RV_REVERTED = 3, RV_AUDITED = 2;
     private const RV_DA = 3, RV_AUDITOR = 5, RV_AUDIT_SUPERVISOR = 10;   // m_employee.designation_id

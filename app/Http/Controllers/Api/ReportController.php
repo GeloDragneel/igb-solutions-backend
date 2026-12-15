@@ -1668,34 +1668,55 @@ class ReportController extends SalesController
             }
         }
 
-        /* ---- Paid per document, up to the end of the period ---- */
+        /* ---- Paid per document, up to the end of the period (+ each payment, for the Paid popup) ---- */
         $nos = array_values(array_unique(array_filter(array_column($docs, 5))));
         $paid = [];
+        $pays = [];   // doc no → [{date, no, kind, amount, note}]
+        $put = function ($doc, $date, $no, string $kind, float $amt, string $note = '') use (&$paid, &$pays) {
+            if (abs($amt) < 0.005) return;
+            $paid[$doc] = ($paid[$doc] ?? 0) + $amt;
+            $pays[$doc][] = ['date' => substr((string) $date, 0, 10), 'no' => (string) $no, 'kind' => $kind, 'amount' => round($amt, 2), 'note' => $note];
+        };
         if ($nos) {
             if ($ar && Schema::hasTable('t_rvoucher_detail')) {
                 // collected = cash + the 2307 withheld by the customer
                 $rc = Schema::getColumnListing('t_rvoucher_detail');
-                $wht = implode('', array_map(fn ($c) => " + COALESCE(`{$c}`,0)", array_values(array_intersect(['2307_vt', '2307_it'], $rc))));
-                $paid = DB::table('t_rvoucher_detail')->whereIn('invoice_no', $nos)
-                    ->where(fn ($w) => $w->whereNull('rv_date')->orWhere('rv_date', '<=', "{$asOf} 23:59:59"))
-                    ->groupBy('invoice_no')->selectRaw("invoice_no AS no, SUM(COALESCE(sub_total,0){$wht}) AS t")->pluck('t', 'no')->all();
+                $w = array_values(array_intersect(['2307_vt', '2307_it'], $rc));
+                $sel = array_merge(['D.invoice_no', 'D.rvoucher_no', 'D.rv_date', 'D.sub_total', 'M.document_no', 'M.bank'], array_map(fn ($c) => "D.{$c}", $w));
+                $rq = DB::table('t_rvoucher_detail as D')->leftJoin('t_rvoucher_master as M', 'M.rvoucher_no', '=', 'D.rvoucher_no')
+                    ->whereIn('D.invoice_no', $nos)
+                    ->where(fn ($x) => $x->whereNull('D.rv_date')->orWhere('D.rv_date', '<=', "{$asOf} 23:59:59"))
+                    ->orderBy('D.rv_date')->get($sel);
+                foreach ($rq as $r) {
+                    $wh = 0.0; foreach ($w as $c) $wh += (float) ($r->{$c} ?? 0);
+                    $put($r->invoice_no, $r->rv_date, $r->document_no ?: $r->rvoucher_no, 'Receive Money', (float) $r->sub_total, (string) ($r->bank ?? ''));
+                    $put($r->invoice_no, $r->rv_date, $r->document_no ?: $r->rvoucher_no, '2307 withheld', $wh);
+                }
             }
             if (!$ar && Schema::hasTable('t_pvoucher_detail')) {
                 // a PO also counts what was paid on its Receive Inventory
                 $gv = Schema::hasColumn('t_grn_master', 'grn_status_id') ? 'grn_status_id' : 'invoice_status_id';
-                $grnOf = DB::table('t_grn_master')->whereIn('ref_data', $nos)->where(fn ($w) => $w->whereNull($gv)->orWhere($gv, '<>', 5))
+                $grnOf = DB::table('t_grn_master')->whereIn('ref_data', $nos)->where(fn ($x) => $x->whereNull($gv)->orWhere($gv, '<>', 5))
                     ->pluck('ref_data', 'grn_no')->all();
-                $rows = DB::table('t_pvoucher_detail')->whereIn('ap_invoice_no', array_merge($nos, array_keys($grnOf)))
-                    ->where(fn ($w) => $w->whereNull('voucher_date')->orWhere('voucher_date', '<=', "{$asOf} 23:59:59"))
-                    ->groupBy('ap_invoice_no')->selectRaw('ap_invoice_no AS no, SUM(amount) AS t')->pluck('t', 'no')->all();
-                foreach ($rows as $no => $t) { $k = $grnOf[$no] ?? $no; $paid[$k] = ($paid[$k] ?? 0) + (float) $t; }
+                // every PV line on the bill / PO (old PVs without a master row are kept too)
+                $pq = DB::table('t_pvoucher_detail as D')->leftJoin('t_pvoucher_master as M', 'M.pvoucher_no', '=', 'D.pvoucher_no')
+                    ->whereIn('D.ap_invoice_no', array_merge($nos, array_keys($grnOf)))
+                    ->where(fn ($x) => $x->whereNull('D.voucher_date')->orWhere('D.voucher_date', '<=', "{$asOf} 23:59:59"))
+                    ->orderBy('D.voucher_date')
+                    ->get(array_merge(['D.ap_invoice_no', 'D.amount', 'D.pvoucher_no', 'D.voucher_date', 'M.document_no', 'M.pv_date', 'M.bank'],
+                        Schema::hasColumn('t_pvoucher_detail', 'account_no') ? ['D.account_no'] : []));
+                foreach ($pq as $r) {
+                    $grn = isset($grnOf[$r->ap_invoice_no]);
+                    $put($grn ? $grnOf[$r->ap_invoice_no] : $r->ap_invoice_no, $r->pv_date ?: $r->voucher_date, $r->document_no ?: $r->pvoucher_no,
+                        $grn ? "Pay Bill · {$r->ap_invoice_no}" : 'Pay Bill (PV)', (float) $r->amount, (string) ($r->bank ?: ($r->account_no ?? '') ?: ''));
+                }
             }
             // Credit Memo on a sales invoice / Debit Memo on a vendor bill lowers what is owed
             if (Schema::hasTable('t_memo_master')) {
                 $mq = DB::table('t_memo_master')->whereIn('ref_invoice_no', $nos)->where('status', 'posted')
                     ->where('side', $ar ? 'customer' : 'supplier')->where('memo_type', $ar ? 'CM' : 'DM')->where('memo_date', '<=', $asOf)
-                    ->groupBy('ref_invoice_no')->selectRaw('ref_invoice_no AS no, SUM(total) AS t')->pluck('t', 'no')->all();
-                foreach ($mq as $no => $t) $paid[$no] = ($paid[$no] ?? 0) + (float) $t;
+                    ->orderBy('memo_date')->get(['ref_invoice_no', 'memo_no', 'document_no', 'memo_date', 'total', 'reason']);
+                foreach ($mq as $r) $put($r->ref_invoice_no, $r->memo_date, $r->document_no ?: $r->memo_no, $ar ? 'Credit Memo' : 'Debit Memo', (float) $r->total, (string) ($r->reason ?? ''));
             }
         }
 
@@ -1705,7 +1726,7 @@ class ReportController extends SalesController
             $p = round((float) ($paid[$ref] ?? 0), 2);
             $amt = round($amt, 2);
             $per[$pid][] = ['date' => substr((string) $date, 0, 10), 'trans_no' => (string) $no, 'type' => $type,
-                'amount' => $amt, 'paid' => $p, 'balance' => round($amt - $p, 2), 'url' => $url];
+                'amount' => $amt, 'paid' => $p, 'balance' => round($amt - $p, 2), 'url' => $url, 'payments' => $pays[$ref] ?? []];
         }
         $vc = Schema::getColumnListing('m_vendor_customer');
         $codeCol = collect(['short_name', 'code', 'vendor_code', 'customer_code', 'contact_code'])->first(fn ($c) => in_array($c, $vc, true));

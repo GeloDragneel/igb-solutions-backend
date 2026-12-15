@@ -64,6 +64,18 @@ class PayBillController extends SalesController
             $po->is_po = true;
             return $po;
         }
+        if ($type === 'grn') {                                   // Receive Inventory
+            $g = DB::table('t_grn_master')->where('receive_by', $by)->where('grn_no', $no)->first();
+            if (!$g) return null;
+            $g->invoice_no = $g->grn_no;
+            $g->transaction_date = $g->grn_date ?? null;
+            $g->document_no = $g->document_no ?? $g->grn_no;
+            $g->account_code = $g->account_code ?? '21100';     // a receipt is paid against Accounts Payable
+            $g->grand_total = $g->grand_total ?? $g->total ?? 0;
+            $g->invoice_status_id = (int) ($g->invoice_status_id ?? 0);
+            $g->is_grn = true;
+            return $g;
+        }
         return DB::table(self::IM)->where('added_by', $by)->where('invoice_no', $no)
             ->whereRaw('LOWER(trans_type) = ?', [$type])->first();
     }
@@ -78,6 +90,39 @@ class PayBillController extends SalesController
         // + supplier Debit Memos (returns / deductions) on this bill – Banking → Debit Memo
         $memo = class_exists(MemoController::class) ? MemoController::lessOn($invoiceNo) : 0.0;
         return round((float) DB::table(self::PD)->where('ap_invoice_no', $invoiceNo)->sum('amount') + $memo, 2);
+    }
+
+    /** paid on a PO = on the PO itself + on its Receive Inventory (so the same goods aren't paid twice) */
+    private function paidOn(object $inv): float
+    {
+        $paid = $this->paid($inv->invoice_no);
+        if (!empty($inv->is_po)) {
+            $grns = DB::table('t_grn_master')->where('receive_by', $inv->added_by)->where('ref_data', $inv->invoice_no)
+                ->where('invoice_status_id', '<>', 5)->pluck('grn_no');
+            if ($grns->isNotEmpty()) $paid += (float) DB::table(self::PD)->whereIn('ap_invoice_no', $grns)->sum('amount');
+        }
+        return round($paid, 2);
+    }
+
+    /**
+     * Receive Inventory from a PO: what was already paid on the PO (advance, or a payment on the PO)
+     * is used up by its receipts in order (first GRN first). Returns the part that lands on this GRN.
+     */
+    private function grnAdvance(int $by, object $g): float
+    {
+        $po = trim((string) ($g->ref_data ?? ''));
+        if ($po === '') return 0.0;
+        $credit = round((float) DB::table(self::PD)->where('ap_invoice_no', $po)->sum('amount'), 2);
+        if ($credit <= 0) return 0.0;
+        $grns = DB::table('t_grn_master')->where('receive_by', $by)->where('ref_data', $po)->where('invoice_status_id', '<>', 5)
+            ->orderBy('id')->get(['id', 'grand_total']);
+        foreach ($grns as $x) {
+            $use = round(min($credit, max(0, (float) $x->grand_total)), 2);
+            if ((int) $x->id === (int) $g->id) return $use;
+            $credit = round($credit - $use, 2);
+            if ($credit <= 0) return 0.0;
+        }
+        return 0.0;
     }
 
     private function isLocked(?int $caid, array $months): bool
@@ -107,7 +152,7 @@ class PayBillController extends SalesController
     private function settle(object $inv): array
     {
         $paid = $this->paid($inv->invoice_no);
-        if (!empty($inv->is_po)) return [$paid, null];          // a PO has no paid / unpaid status
+        if (!empty($inv->is_po) || !empty($inv->is_grn)) return [$paid, null];   // a PO / Receive Inventory has no paid / unpaid status
         $status = PA::statusFor((float) $inv->grand_total, $paid);
         $upd = ['invoice_status_id' => $status, 'updated_at' => now()];
         if ($status === PA::statusId('PAID') && strtolower((string) ($inv->record_status ?? '')) === 'billing') $upd['record_status'] = 'posted';
@@ -123,7 +168,8 @@ class PayBillController extends SalesController
         $inv = $this->invoice($by, $type, $invoiceNo);
         if (!$inv) return response()->json(['message' => 'Invoice not found.'], 404);
 
-        $paid = $this->paid($inv->invoice_no);
+        $paid = $this->paidOn($inv);
+        $advance = !empty($inv->is_grn) ? $this->grnAdvance($by, $inv) : 0.0;     // already paid on its PO
         $rows = DB::table(self::PD . ' as D')->join(self::PM . ' as M', 'M.pvoucher_no', '=', 'D.pvoucher_no')
             ->where('D.ap_invoice_no', $inv->invoice_no)->orderByDesc('M.pv_date')->orderByDesc('M.id')
             ->get(array_filter(['M.id', 'M.pvoucher_no', 'M.pv_date', 'M.document_no', 'M.bank', 'M.payment_type', 'M.ref_data', 'D.amount',
@@ -142,7 +188,9 @@ class PayBillController extends SalesController
             'document_no' => $inv->document_no,
             'grand_total' => round((float) $inv->grand_total, 2),
             'paid' => $paid,
-            'balance' => round((float) $inv->grand_total - $paid, 2),
+            'advance_applied' => $advance,
+            'po_number' => !empty($inv->is_grn) ? ($inv->ref_data ?: null) : null,
+            'balance' => round((float) $inv->grand_total - $advance - $paid, 2),
             'account_code' => $inv->account_code,
             'is_payable' => PA::isPayable($by, $inv->account_code),
             'payments' => $rows->map(fn ($r) => [
@@ -176,6 +224,7 @@ class PayBillController extends SalesController
 
         // PO: advance → the "Advances to Suppliers" account · already received → Accounts Payable
         $debitAccount = $inv->account_code ?? null;
+        if (!empty($inv->is_grn)) $debitAccount = '21100';             // Receive Inventory → pays the payable
         if (!empty($inv->is_po)) {
             if ((int) $inv->po_status_id === 5) return response()->json(['message' => 'This purchase order is void.'], 422);
             if ($this->poReceived($by, $inv->invoice_no)) {
@@ -188,7 +237,8 @@ class PayBillController extends SalesController
         }
 
         $amount = round((float) $d['amount'], 2);
-        $balance = round((float) $inv->grand_total - $this->paid($inv->invoice_no), 2);
+        $advance = !empty($inv->is_grn) ? $this->grnAdvance($by, $inv) : 0.0;
+        $balance = round((float) $inv->grand_total - $advance - $this->paidOn($inv), 2);
         if ($amount > $balance + 0.01) return response()->json(['message' => 'More than the balance (' . number_format($balance, 2) . ').'], 422);
         if ($this->isLocked($this->caidFor($request), [substr($d['pv_date'], 0, 7)])) return response()->json(['message' => 'Declared Month is disabled'], 422);
 
@@ -200,8 +250,8 @@ class PayBillController extends SalesController
             return response()->json(['message' => 'Attachment upload failed. Please try again.'], 422);
         }
 
-        return DB::transaction(function () use ($by, $d, $inv, $amount, $no, $file, $debitAccount) {
-            $vendorId = (int) ($inv->{$this->vendorCol()} ?? 0);
+        return DB::transaction(function () use ($by, $d, $inv, $amount, $no, $file, $debitAccount, $advance) {
+            $vendorId = (int) ($inv->vendor_id ?? $inv->{$this->vendorCol()} ?? 0);
             $vendor = $vendorId ? DB::table('m_vendor_customer')->where('id', $vendorId)->value('name') : null;
             $ex = (float) ($inv->ex_rate ?? 1) ?: 1;
 
@@ -220,8 +270,8 @@ class PayBillController extends SalesController
                 'payment_type' => $d['payment_type'] ?? null, 'created_at' => now(), 'updated_at' => now(),
             ]));
 
-            [$paid] = $this->settle($inv);
-            $left = round((float) $inv->grand_total - $paid, 2);
+            $this->settle($inv);
+            $left = round((float) $inv->grand_total - $advance - $this->paidOn($inv), 2);
             $what = !empty($inv->is_po) && $debitAccount !== '21100' ? 'advance' : 'bill';
             return response()->json(['pvoucher_no' => $no, 'balance' => $left,
                 'message' => $left <= 0.009 ? "{$no} saved – {$what} fully paid" : "{$no} saved – balance " . number_format($left, 2)]);

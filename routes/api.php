@@ -373,7 +373,11 @@ Route::middleware(['auth:sanctum', 'txlog'])->group(function () {
     Route::post('/fixed-assets/{id}/dispose', [FixedAssetController::class, 'faDispose'])->whereNumber('id');
     Route::post('/fixed-assets/{id}/restore', [FixedAssetController::class, 'faRestore'])->whereNumber('id');
     Route::get('/fixed-assets/vendors', [FixedAssetController::class, 'faVendors']);
-    
+    Route::get('/fixed-assets/{id}/attachments', [FixedAssetController::class, 'faFiles'])->whereNumber('id');
+    Route::post('/fixed-assets/{id}/attachments', [FixedAssetController::class, 'faUpload'])->whereNumber('id');
+    Route::get('/fixed-assets/{id}/attachments/{fileId}', [FixedAssetController::class, 'faFile'])->whereNumber('id')->whereNumber('fileId');
+    Route::delete('/fixed-assets/{id}/attachments/{fileId}', [FixedAssetController::class, 'faFileDelete'])->whereNumber('id')->whereNumber('fileId');
+
     Route::get('/engagements/{type}', [EngagementController::class, 'engIndex'])->whereIn('type', ['import', 'export']);
     Route::post('/engagements/{type}', [EngagementController::class, 'engStore'])->whereIn('type', ['import', 'export']);
     Route::put('/engagements/{type}/{id}', [EngagementController::class, 'engUpdate'])->whereIn('type', ['import', 'export'])->whereNumber('id');

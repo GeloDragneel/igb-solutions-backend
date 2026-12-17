@@ -2718,6 +2718,36 @@ class ReportController extends SalesController
     }
 
     /* GET /api/reports/changes-in-equity?year=2026&branch=current */
+    /**
+     * Income Tax Expense on a year's net income – same formula as BIR & Tax → Income Tax Summary / Annual Summary
+     *   individual: graduated brackets → (income − bracket min) × rate + base tax · corporation: 20% · loss: 0
+     */
+    private function incomeTaxOn(float $income, $client): float
+    {
+        if ($income <= 0) return 0.0;
+        if ($this->itsCorporate($client)) return round($income * 0.20, 2);
+        $brackets = Schema::hasTable('m_tax_brackets')
+            ? DB::table('m_tax_brackets')->orderBy('bracket_min')->get()->map(fn ($b) => [
+                'min' => (float) $b->bracket_min, 'max' => ($b->bracket_max === null || (float) $b->bracket_max <= (float) $b->bracket_min) ? null : (float) $b->bracket_max,
+                'base' => (float) $b->base_tax, 'rate' => (float) $b->rate,
+            ])->values()->all()
+            : self::ITS_BRACKETS;
+        $hit = null;
+        foreach ($brackets as $b) if ($income >= $b['min'] && ($b['max'] === null || $income < $b['max'])) { $hit = $b; break; }
+        if (!$hit && $brackets) { $top = end($brackets); if ($income >= $top['min']) $hit = $top; }
+        return $hit ? round(($income - $hit['min']) * $hit['rate'] + $hit['base'], 2) : 0.0;
+    }
+
+    /** an Income Tax Expense already booked in the ledger for the period (then nothing more is deducted) */
+    private function bookedIncomeTax(array $bal, $coa): bool
+    {
+        foreach ($bal as $r) {
+            $name = (string) (($coa[$r['code']]->account_name ?? null) ?: ($r['name'] ?? ''));
+            if (preg_match('/income\s*tax\s*(expense|provision)|provision\s*for\s*income\s*tax/i', $name) && abs((float) ($r['balance'] ?? 0)) >= 0.005) return true;
+        }
+        return false;
+    }
+
     public function changesInEquity(Request $request)
     {
         $d = $request->validate([
@@ -2750,6 +2780,17 @@ class ReportController extends SalesController
         $cp = $this->reParts($cur, $coa);
         $reBegin = $pp['net_income'] + $pp['adjustments'] - $pp['dividends'];
 
+        // Income Tax Expense (Income Tax Summary formula) – deducted from net income unless it was booked in the ledger
+        //   this year: on this year's net income · Balance, January 1: each earlier year's tax (last 5 years)
+        $taxCur = $this->bookedIncomeTax($cur, $coa) ? 0.0 : $this->incomeTaxOn((float) $cp['net_income'], $client);
+        $taxPrev = 0.0;
+        for ($py = $y - 5; $py < $y; $py++) {
+            $b = $this->accountBalances($ids, "{$py}-01-01", "{$py}-12-31");
+            if (!$b || $this->bookedIncomeTax($b, $coa)) continue;
+            $taxPrev += $this->incomeTaxOn((float) $this->reParts($b, $coa)['net_income'], $client);
+        }
+        $reBegin -= $taxPrev;
+
         $columns = [];
         foreach ($capital as $code => $name) $columns[] = ['key' => (string) $code, 'label' => $name];
         $columns[] = ['key' => 're', 'label' => 'Retained Earnings'];
@@ -2769,13 +2810,22 @@ class ReportController extends SalesController
 
         $lines = [$row('row', "Balance, January 1, {$y}", $begin)];
         if ($capital) $lines[] = $row('row', 'Contributions / (withdrawals) of capital', $contrib);
-        $lines[] = $row('row', 'Net income (loss) for the year', ['re' => $cp['net_income']]);
+        // $lines[] = $row('row', 'Net income (loss) for the year', ['re' => $cp['net_income']]);
+        if ($taxCur > 0) {
+            $lines[] = $row('row', 'Net income (loss) before tax', ['re' => $cp['net_income']]);
+            $lines[] = $row('row', 'Less: Income tax expense', ['re' => -$taxCur]);
+            $lines[] = $row('row', 'Net income (loss) for the year', ['re' => $cp['net_income'] - $taxCur]);
+        } else {
+            $lines[] = $row('row', 'Net income (loss) for the year', ['re' => $cp['net_income']]);
+        }
         if (abs($cp['adjustments']) >= 0.005) $lines[] = $row('row', 'Adjustments to retained earnings', ['re' => $cp['adjustments']]);
         $lines[] = $row('row', 'Dividends / drawings', ['re' => -$cp['dividends']]);
 
+        // ending = every line except the two "before tax / tax" lines (they make up "Net income for the year")
         $end = [];
+        $count = array_values(array_filter($lines, fn ($l) => !in_array($l['label'], ['Net income (loss) before tax', 'Less: Income tax expense'], true)));
         foreach ($columns as $c) {
-            $end[$c['key']] = array_sum(array_map(fn ($l) => $l['values'][$c['key']], $lines));
+            $end[$c['key']] = array_sum(array_map(fn ($l) => $l['values'][$c['key']], $count));
         }
         $lines[] = $row('grand', "Balance, December 31, {$y}", $end);
 
@@ -7174,6 +7224,7 @@ class ReportController extends SalesController
         ]);
     }
 
+
     /* =====================================================================
        REVERTED SUMMARY  (old pages/Reports/Reverted_Summary.php)
        Paste INSIDE ReportController, under the VAT Summary block — it reuses its helpers (vsPick, vsTable, vsOnly, vsVendor).
@@ -7183,7 +7234,7 @@ class ReportController extends SalesController
        GET  /reports/reverted/{type}/{invoiceNo}    one invoice (old doGetMasterInfo + doGetTableDetails)   type = sales|purchase|expense
        GET  /reports/reverted/{type}/{invoiceNo}/attachment   the invoice's file (S3) for the popup viewer
        POST /reports/reverted/{type}/{invoiceNo}/audit   AUDITOR → Audited (old doAuditReview)
-    ===================================================================== */
+       ===================================================================== */
 
     private const RV_REVERTED = 3, RV_AUDITED = 2;
     private const RV_DA = 3, RV_AUDITOR = 5, RV_AUDIT_SUPERVISOR = 10;   // m_employee.designation_id

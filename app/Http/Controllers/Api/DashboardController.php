@@ -72,7 +72,12 @@ class DashboardController extends SalesController
         $q = DB::table('t_purchase_expense_detail as D')->whereIn('D.added_by', $ids)
             ->whereRaw('LOWER(TRIM(D.trans_type)) = ?', [$kind])
             ->where('D.record_status', 'posted')->where('D.invoice_status_id', '<>', 5);
-        if ($kind === 'purchases') $q->where('D.amount', '<>', 0);
+        if ($kind === 'purchases') {
+            $q->where('D.amount', '<>', 0)
+                // a bill line on a 2xxxx payable account only clears goods already received (Receive Inventory, counted below) –
+                // not counted again (same rule as Income Tax Summary / Inventory → Stocks)
+                ->where(fn ($w) => $w->whereNull('D.account_code')->orWhere('D.account_code', 'not like', '2%'));
+        }
         else $q->join('m_vendor_customer as VX', 'VX.id', '=', 'D.vendor_id');   // Expense Report: vendor must exist
         return $q;
     }

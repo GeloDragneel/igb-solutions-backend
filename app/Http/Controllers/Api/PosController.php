@@ -351,8 +351,11 @@ class PosController extends SalesController
     {
         if (!$ids || !$this->hasT('m_item_components')) return [];
         $out = [];
-        foreach (DB::table('m_item_components')->whereIn('item_id', $ids)->get(['item_id', 'component_item_id', 'quantity']) as $c) {
-            $out[(int) $c->item_id][] = [(int) $c->component_item_id, (float) $c->quantity];
+        $uq = Schema::hasColumn('m_item_components', 'unit_qty');
+        foreach (DB::table('m_item_components')->whereIn('item_id', $ids)->get(array_merge(['item_id', 'component_item_id', 'quantity'], $uq ? ['unit_qty'] : [])) as $c) {
+            // base units: Qty × the unit's size (2 BOX of 12 = 24)
+            $size = $uq && (float) $c->unit_qty > 0 ? (float) $c->unit_qty : 1.0;
+            $out[(int) $c->item_id][] = [(int) $c->component_item_id, (float) $c->quantity * $size];
         }
         return $out;
     }
@@ -392,30 +395,67 @@ class PosController extends SalesController
         return 'vatable';
     }
 
-    /** on hand per item: beginning + received + adjustments − sold (not void / invalid) */
+    /** unit size per item + unit (Unit List: BOX = 12 → 12) – base units for every movement */
+    private function unitSizes(array $ids): array
+    {
+        $out = [];
+        foreach (\App\Models\ProductUnit::whereIn('product_id', $ids)->get(['product_id', 'unit_type_id', 'description']) as $u) {
+            $v = (float) $u->description;
+            $out[(int) $u->product_id][(int) $u->unit_type_id] = $v > 0 ? $v : 1.0;
+        }
+        return $out;
+    }
+
+    /**
+     * on hand per item, in base units – same sources as Inventory → Stocks:
+     *   beginning + Receive Inventory + Purchases (direct buy) ± adjustments − sold (not void / invalid) − POS not posted yet
+     */
     private function stock(int $by, array $ids): array
     {
         if (!$ids) return [];
         $q = array_fill_keys($ids, 0.0);
         $add = function ($rows, $sign = 1) use (&$q) { foreach ($rows as $id => $n) if (isset($q[$id])) $q[$id] += $sign * (float) $n; };
+        $size = $this->unitSizes($ids);
+        // rows of (item_id, unit_type_id, n) → [item_id => n × unit size]
+        $base = function ($rows) use ($size) {
+            $out = [];
+            foreach ($rows as $r) {
+                $f = $size[(int) $r->item_id][(int) ($r->u ?? 0)] ?? 1.0;
+                $out[(int) $r->item_id] = ($out[(int) $r->item_id] ?? 0) + (float) $r->n * $f;
+            }
+            return $out;
+        };
 
         if (Schema::hasTable('t_beg_balance_product')) {
             $add(DB::table('t_beg_balance_product')->where('added_by', $by)->whereIn('item_id', $ids)
                 ->groupBy('item_id')->selectRaw('item_id, SUM(quantity) AS n')->pluck('n', 'item_id'));
         }
-        $add(DB::table('t_grn_detail as L')->join('t_grn_master as M', 'M.grn_no', '=', 'L.grn_no')
-            ->where('L.receive_by', $by)->whereIn('L.item_id', $ids)->where('M.invoice_status_id', '<>', self::VOID)
-            ->groupBy('L.item_id')->selectRaw('L.item_id, SUM(L.qty) AS n')->pluck('n', 'item_id'));
+        // PO → Receive Inventory
+        $gv = Schema::hasColumn('t_grn_master', 'grn_status_id') ? 'grn_status_id' : 'invoice_status_id';
+        $gu = in_array('unit_type_id', $this->colsOf('t_grn_detail'), true) ? 'L.unit_type_id' : '0';
+        $add($base(DB::table('t_grn_detail as L')->join('t_grn_master as M', 'M.grn_no', '=', 'L.grn_no')
+            ->where('L.receive_by', $by)->whereIn('L.item_id', $ids)
+            ->where(fn ($w) => $w->whereNull("M.{$gv}")->orWhere("M.{$gv}", '<>', self::VOID))
+            ->groupBy(array_values(array_filter(['L.item_id', $gu !== '0' ? $gu : null])))->selectRaw("L.item_id, {$gu} AS u, SUM(L.qty) AS n")->get()));
+        // Purchases (direct buy) – same rule as Inventory → Stocks: Purchases, not void, posted / billing, not on a 2xxxx payable account
+        $add($base(DB::table('t_purchase_expense_detail as L')->join('t_purchase_expense_master as M', 'M.invoice_no', '=', 'L.invoice_no')
+            ->where('M.added_by', $by)->whereIn('L.item_id', $ids)
+            ->whereRaw('LOWER(M.trans_type) = ?', ['purchases'])
+            ->where('M.invoice_status_id', '<>', self::VOID)
+            ->where(fn ($w) => $w->whereNull('M.record_status')->orWhereIn('M.record_status', ['posted', 'billing']))
+            ->where(fn ($w) => $w->whereNull('L.account_code')->orWhere('L.account_code', 'not like', '2%'))
+            ->groupBy('L.item_id', 'L.unit_type_id')->selectRaw('L.item_id, L.unit_type_id AS u, SUM(L.quantity) AS n')->get()));
         if (Schema::hasTable('t_inventory_adjustment')) {
             $add(DB::table('t_inventory_adjustment')->where('added_by', $by)->whereIn('item_id', $ids)
                 ->groupBy('item_id')->selectRaw('item_id, SUM(qty) AS n')->pluck('n', 'item_id'));
         }
+        // sold (Sales) – in base units (1 BOX sold = 12 out)
         $sq = DB::table('t_sales_invoice_detail as L')->where('L.added_by', $by)->whereIn('L.item_id', $ids)
             ->where(fn ($w) => $w->whereNull('L.invoice_status_id')->orWhere('L.invoice_status_id', '<>', self::VOID));
         if (in_array('trans_type', $this->colsOf('t_sales_invoice_detail'), true)) {
             $sq->where(fn ($w) => $w->whereNull('L.trans_type')->orWhereNotIn('L.trans_type', ['invalid', 'adjustment']));
         }
-        $add($sq->groupBy('L.item_id')->selectRaw('L.item_id, SUM(L.quantity) AS n')->pluck('n', 'item_id'), -1);
+        $add($base($sq->groupBy('L.item_id', 'L.unit_type_id')->selectRaw('L.item_id, L.unit_type_id AS u, SUM(L.quantity) AS n')->get()), -1);
 
         // POS sales not posted to Sales yet
         if (Schema::hasTable('t_pos_sale')) {

@@ -612,6 +612,8 @@ class BirReturnController extends ReportController
         if ($rows->isEmpty()) return [];
         // new filings: a General Journal entry (jv_no) + payments in t_bir_return_payment
         $isGj = fn ($r) => !empty($r->jv_no ?? null);
+        // FILE & SUBMITTED only saves the entry (draft) – it goes to the General Journal on the first Pay
+        $isDraft = fn ($r) => empty($r->jv_no ?? null) && !empty($r->lines ?? null);
         $gjRows = $rows->filter($isGj);
         $gjAlive = $gjRows->isEmpty() ? collect() : DB::table('t_general_journal')->where('added_by', $by)
             ->whereIn('jv_no', $gjRows->pluck('jv_no')->all())->distinct()->pluck('jv_no')->flip();
@@ -625,7 +627,9 @@ class BirReturnController extends ReportController
             ->where('invoice_status_id', 5)->pluck('invoice_no')->flip();
         $out = [];
         foreach ($rows as $name => $r) {
-            if ($isGj($r)) {
+            if ($isDraft($r)) {
+                $p = 0.0;                                         // filed, nothing paid / posted yet
+            } elseif ($isGj($r)) {
                 if (!isset($gjAlive[$r->jv_no])) continue;       // journal entry deleted → not filed
                 $p = round((float) ($gjPaid[$r->id] ?? 0), 2);
             } else {
@@ -637,7 +641,7 @@ class BirReturnController extends ReportController
                 'status'     => $amt <= 0.009 || $p >= $amt - 0.009 ? 'paid' : ($p > 0 ? 'partial' : 'unpaid'),
                 'invoice_no' => $r->invoice_no,
                 'jv_no'      => $r->jv_no ?? null,
-                'kind'       => $isGj($r) ? 'journal' : 'expenses',   // journal = General Journal + BIR payments · expenses = old Pay Bill
+                'kind'       => $isDraft($r) ? 'draft' : ($isGj($r) ? 'journal' : 'expenses'),   // draft = filed, posted on Pay · journal = General Journal + BIR payments · expenses = old Pay Bill
                 'amount'     => $amt,
                 'paid'       => $p,
                 'balance'    => round(max(0, $amt - $p), 2),
@@ -967,7 +971,7 @@ class BirReturnController extends ReportController
         $by = $this->booksOf($request);
         $d = $request->validate([
             'date'                 => ['required', 'date'],
-            'declared_month'       => ['required', 'date_format:Y-m'],
+            'declared_month'       => ['nullable', 'date_format:Y-m'],   // hidden on the page: always the month of Date filed (below)
             'remarks'              => ['nullable', 'string', 'max:255'],
             'item_id'              => ['nullable', 'integer'],   // not used any more (General Journal has no items)
             'lines'                => ['required', 'array', 'min:2', 'max:20'],
@@ -978,6 +982,7 @@ class BirReturnController extends ReportController
         ], ['lines.*.account_code.required' => 'Pick an account on every line.', 'item_id.required' => 'Pick the item to use.', 'item_id.exists' => 'Pick the item to use.']);
 
         abort_if($this->filingOf($request, $name), 422, 'This return is already filed.');
+        $d['declared_month'] = substr((string) $d['date'], 0, 7);       // declared month = the month of Date filed
         $caid = $this->caidFor($request);
 
         $lines = collect($d['lines'])->map(fn ($l) => ['side' => $l['side'], 'code' => trim($l['account_code']), 'amount' => round((float) $l['amount'], 2), 'bill' => (bool) ($l['bill'] ?? false)])
@@ -1003,30 +1008,42 @@ class BirReturnController extends ReportController
         [, $recon] = $this->reconcile($request, $form, $from, $to, $chart, $retLines);
         $reconciled = $recon === 'no_books' ? null : $recon === 'reconciled';
 
-        abort_unless(Schema::hasColumn(self::FILING, 'jv_no'), 422, 'Run the BIR General Journal migration first (php artisan migrate).');
+        abort_unless(Schema::hasColumn(self::FILING, 'jv_no') && Schema::hasColumn(self::FILING, 'lines'), 422, 'Run the BIR migrations first (php artisan migrate).');
 
-        return DB::transaction(function () use ($request, $d, $by, $lines, $bill, $name, $form, $from, $to, $label, $parts, $reconciled) {
-            // reference: BIR-2550Q-122026Q4 (unique for this client)
-            $base = 'BIR-' . $this->birFolder($form) . '-' . ($parts[2] ?? date('ymd'));
-            $jv = $base;
-            for ($n = 2; DB::table('t_general_journal')->where('added_by', $by)->where('jv_no', $jv)->exists(); $n++) $jv = "{$base}-{$n}";
+        // FILE & SUBMITTED = draft: the entry is kept with the filing; nothing goes to the General Journal yet.
+        // It is posted on the first Pay (see payStore), together with the payment.
+        $remarks = mb_substr($d['remarks'] ?: "BIR {$form} {$label} · FILE & SUBMITTED", 0, 255);
+        DB::table(self::FILING)->insert(array_intersect_key([
+            'added_by' => $by, 'filename' => $name, 'form' => $form, 'return_period' => $label, 'period_from' => $from, 'period_to' => $to,
+            'invoice_no' => null, 'jv_no' => null, 'bill_account' => $bill['code'], 'amount' => $bill['amount'], 'filed_date' => $d['date'],
+            'filed_by' => $request->user()->id ?? null, 'reconciled' => $reconciled,
+            'lines' => json_encode(['date' => $d['date'], 'declared_month' => $d['declared_month'], 'remarks' => $remarks,
+                'lines' => $lines->values()->all()]),
+            'created_at' => now(), 'updated_at' => now(),
+        ], array_flip(Schema::getColumnListing(self::FILING))));
 
-            $remarks = mb_substr($d['remarks'] ?: "BIR {$form} {$label} · FILE & SUBMITTED", 0, 255);
-            $this->gjInsert($request, $by, $jv, $d['date'], $d['declared_month'], $lines->map(fn ($l) => [
+        return response()->json(['message' => 'Filed & submitted (draft) · ' . number_format($bill['amount'], 2) . ' to pay – it goes to the General Journal when you Pay']);
+    }
+
+    /** a draft filing → its FILE & SUBMITTED entry in the General Journal (called when the first payment is saved) */
+    private function postDraft(Request $request, int $by, object $f): object
+    {
+        $saved = json_decode((string) $f->lines, true) ?: [];
+        $parts = explode('-', basename((string) $f->filename, '.xml'));
+        $base = 'BIR-' . $this->birFolder((string) $f->form) . '-' . ($parts[2] ?? date('ymd'));
+        $jv = $base;
+        for ($n = 2; DB::table('t_general_journal')->where('added_by', $by)->where('jv_no', $jv)->exists(); $n++) $jv = "{$base}-{$n}";
+        $remarks = (string) ($saved['remarks'] ?? "BIR {$f->form} {$f->return_period} · FILE & SUBMITTED");
+
+        $this->gjInsert($request, $by, $jv, (string) ($saved['date'] ?? $f->filed_date), (string) ($saved['declared_month'] ?? substr((string) $f->period_to, 0, 7)),
+            array_map(fn ($l) => [
                 'account_code' => $l['code'],
                 'debit'  => $l['side'] === 'dr' ? $l['amount'] : 0,
                 'credit' => $l['side'] === 'cr' ? $l['amount'] : 0,
-                'remarks' => $l['bill'] ? mb_substr("{$remarks} · to pay", 0, 255) : $remarks,
-            ])->all());
-
-            DB::table(self::FILING)->insert(array_intersect_key([
-                'added_by' => $by, 'filename' => $name, 'form' => $form, 'return_period' => $label, 'period_from' => $from, 'period_to' => $to,
-                'invoice_no' => $jv, 'jv_no' => $jv, 'bill_account' => $bill['code'], 'amount' => $bill['amount'], 'filed_date' => $d['date'],
-                'filed_by' => $request->user()->id ?? null, 'reconciled' => $reconciled, 'created_at' => now(), 'updated_at' => now(),
-            ], array_flip(Schema::getColumnListing(self::FILING))));
-
-            return response()->json(['message' => "Filed & submitted · General Journal {$jv} (" . number_format($bill['amount'], 2) . ' to pay)', 'jv_no' => $jv]);
-        });
+                'remarks' => !empty($l['bill']) ? mb_substr("{$remarks} · to pay", 0, 255) : $remarks,
+            ], $saved['lines'] ?? []));
+        DB::table(self::FILING)->where('id', $f->id)->update(['invoice_no' => $jv, 'jv_no' => $jv, 'updated_at' => now()]);
+        return DB::table(self::FILING)->where('id', $f->id)->first();
     }
 
     /* =====================================================================
@@ -1069,7 +1086,7 @@ class BirReturnController extends ReportController
         $by = $this->booksOf($request);
         $f = DB::table(self::FILING)->where('added_by', $by)->where('filename', $name)->first();
         abort_unless($f, 404, 'This return is not filed yet.');
-        if (empty($f->jv_no)) $f = $this->moveToJournal($request, $by, $f);
+        if (empty($f->jv_no) && empty($f->lines ?? null)) $f = $this->moveToJournal($request, $by, $f);   // old Expenses-bill filing
         return $f;
     }
 
@@ -1116,9 +1133,9 @@ class BirReturnController extends ReportController
         $paid = round((float) $rows->sum('amount'), 2);
         return response()->json([
             'document_no' => "BIR {$f->form} · {$f->return_period}",
-            'jv_no'       => $f->jv_no,
+            'jv_no'       => $f->jv_no,                     // null = draft: posted with the first payment
             'form_folder' => 'BIR_Return/' . $this->birFolder((string) $f->form),
-            'payable'     => $f->bill_account ?: DB::table('t_general_journal')->where('added_by', $this->booksOf($request))->where('jv_no', $f->jv_no)
+            'payable'     => $f->bill_account ?: DB::table('t_general_journal')->where('added_by', $this->booksOf($request))->where('jv_no', (string) $f->jv_no)
                 ->where('credit', '>', 0)->orderByDesc('credit')->value('account_code'),
             'grand_total' => round((float) $f->amount, 2),
             'paid'        => $paid,
@@ -1150,7 +1167,7 @@ class BirReturnController extends ReportController
         $amount = round((float) $d['amount'], 2);
         $balance = round((float) $f->amount - (float) DB::table(self::PAYMENT)->where('filing_id', $f->id)->sum('amount'), 2);
         abort_if($amount > $balance + 0.01, 422, 'More than the balance (' . number_format($balance, 2) . ').');
-        $payable = $f->bill_account ?: DB::table('t_general_journal')->where('added_by', $by)->where('jv_no', $f->jv_no)->where('credit', '>', 0)
+        $payable = $f->bill_account ?: DB::table('t_general_journal')->where('added_by', $by)->where('jv_no', (string) $f->jv_no)->where('credit', '>', 0)
             ->orderByDesc('credit')->value('account_code');
         abort_unless($payable, 422, 'The tax payable account of this return was not found.');
         abort_if($payable === $d['bank'], 422, 'Pick the cash / bank account, not the tax payable account.');
@@ -1175,6 +1192,8 @@ class BirReturnController extends ReportController
 
         $remarks = mb_substr(trim(($d['particulars'] ?? '') ?: "BIR {$f->form} {$f->return_period} · payment") . ($d['ref_data'] ? " · Ref {$d['ref_data']}" : ''), 0, 255);
         DB::transaction(function () use ($request, $by, $f, $d, $amount, $jv, $payable, $remarks, $file) {
+            // first payment of a draft filing → its FILE & SUBMITTED entry goes to the General Journal now
+            if (empty($f->jv_no) && !empty($f->lines ?? null)) $f = $this->postDraft($request, $by, $f);
             $this->gjInsert($request, $by, $jv, $d['pv_date'], substr($d['pv_date'], 0, 7), [
                 ['account_code' => $payable, 'debit' => $amount, 'credit' => 0, 'remarks' => $remarks],
                 ['account_code' => $d['bank'], 'debit' => 0, 'credit' => $amount, 'remarks' => $remarks],
